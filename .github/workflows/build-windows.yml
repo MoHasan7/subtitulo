@@ -12,8 +12,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - variant: gpu-vulkan
-            features: "diarize,vulkan"
           - variant: cpu
             features: "diarize"
     steps:
@@ -21,16 +19,11 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Install Vulkan SDK
-        if: matrix.variant == 'gpu-vulkan'
-        uses: humbletim/install-vulkan-sdk@v1.2
-        with:
-          version: latest
-          cache: true
-
       - name: Build
         shell: pwsh
-        run: cargo build --release --no-default-features --features "${{ matrix.features }}"
+        run: |
+          New-Item -ItemType Directory -Force -Path target\release\deps | Out-Null
+          cargo build --release --no-default-features --features "${{ matrix.features }}"
 
       - name: Package (with ffmpeg)
         shell: pwsh
