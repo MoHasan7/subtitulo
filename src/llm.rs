@@ -46,11 +46,7 @@ impl Pool {
                 slots.push(Slot { provider: p.clone(), key: k, dead: false, until: None });
             }
         }
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(180)))
-            .http_status_as_error(false)
-            .build()
-            .into();
+        let agent = crate::net::api_agent(180);
         Self { slots, cur: 0, rotation, agent, log: vec![] }
     }
 
@@ -248,11 +244,7 @@ pub fn extract_json(s: &str) -> Result<Value> {
 /// Connection test for the Settings screen: every key is tried on its own, and for
 /// OpenAI-compatible servers the model list is checked too. One line per finding.
 pub fn test_provider(p: &Provider) -> Result<String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(40)))
-        .http_status_as_error(false)
-        .build()
-        .into();
+    let agent = crate::net::api_agent(40);
     let mut keys = p.key_list();
     if keys.is_empty() {
         if p.kind != ProviderKind::OpenAiCompatible {
@@ -277,8 +269,8 @@ pub fn test_provider(p: &Provider) -> Result<String> {
             Err(CallError::Transient(m)) => lines.push(format!("{name}: can't reach server ({m})")),
         }
     }
-    if p.kind == ProviderKind::OpenAiCompatible {
-        if let Some(models) = list_models(&agent, p, &keys[0]) {
+    {
+        if let Ok(models) = list_models(&agent, p, &keys[0]) {
             let has = models.iter().any(|m| m == &p.model);
             let sample: Vec<&str> = models.iter().take(8).map(|s| s.as_str()).collect();
             lines.push(format!(
@@ -293,18 +285,92 @@ pub fn test_provider(p: &Provider) -> Result<String> {
     if ok > 0 { Ok(text) } else { Err(anyhow!(text)) }
 }
 
-/// GET {base}/models (OpenAI-compatible). None if the server doesn't offer it.
-fn list_models(agent: &ureq::Agent, p: &Provider, key: &str) -> Option<Vec<String>> {
-    let url = format!("{}/models", p.base_url.trim_end_matches('/'));
-    let mut req = agent.get(&url);
-    if !key.is_empty() {
-        req = req.header("Authorization", format!("Bearer {key}"));
+/// Every model the server offers for text generation, newest names first where the
+/// server orders them. Uses the first key.
+pub fn fetch_models(p: &Provider) -> Result<Vec<String>> {
+    let agent = crate::net::api_agent(40);
+    let key = p.key_list().into_iter().next().unwrap_or_default();
+    if key.is_empty() && p.kind != ProviderKind::OpenAiCompatible {
+        return Err(anyhow!("Enter an API key first."));
     }
-    let mut r = req.call().ok()?;
-    if r.status().as_u16() != 200 {
-        return None;
+    let mut m = list_models(&agent, p, &key)?;
+    m.dedup();
+    if m.is_empty() {
+        return Err(anyhow!("The server listed no models."));
     }
-    let v: Value = serde_json::from_str(&r.body_mut().read_to_string().ok()?).ok()?;
-    let ids: Vec<String> = v["data"].as_array()?.iter().filter_map(|m| m["id"].as_str().map(str::to_string)).collect();
-    (!ids.is_empty()).then_some(ids)
+    Ok(m)
+}
+
+/// GET {base}/models for each provider type.
+fn list_models(agent: &ureq::Agent, p: &Provider, key: &str) -> Result<Vec<String>> {
+    let base = p.base_url.trim().trim_end_matches('/');
+    let mut out = Vec::new();
+    let mut page = String::new();
+    for _ in 0..20 {
+        let url = match p.kind {
+            ProviderKind::Gemini => {
+                if page.is_empty() { format!("{base}/models?pageSize=1000") } else { format!("{base}/models?pageSize=1000&pageToken={page}") }
+            }
+            ProviderKind::Anthropic => format!("{base}/models?limit=1000"),
+            ProviderKind::OpenAiCompatible => format!("{base}/models"),
+        };
+        let mut req = agent.get(&url);
+        match p.kind {
+            ProviderKind::Gemini => req = req.header("x-goog-api-key", key),
+            ProviderKind::Anthropic => req = req.header("x-api-key", key).header("anthropic-version", "2023-06-01"),
+            ProviderKind::OpenAiCompatible => {
+                if !key.is_empty() {
+                    req = req.header("Authorization", format!("Bearer {key}"));
+                }
+            }
+        }
+        let mut r = req.call().map_err(|e| anyhow!("can't reach server: {e}"))?;
+        let code = r.status().as_u16();
+        let body = r.body_mut().read_to_string().unwrap_or_default();
+        if code != 200 {
+            let msg = serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|v| v["error"]["message"].as_str().or(v["error"].as_str()).or(v["message"].as_str()).map(str::to_string))
+                .unwrap_or_else(|| body.chars().take(200).collect());
+            return Err(anyhow!("HTTP {code}: {msg}"));
+        }
+        let v: Value = serde_json::from_str(&body).map_err(|_| anyhow!("unexpected reply from server"))?;
+        match p.kind {
+            ProviderKind::Gemini => {
+                for m in v["models"].as_array().cloned().unwrap_or_default() {
+                    let gen = m["supportedGenerationMethods"]
+                        .as_array()
+                        .map(|a| a.iter().any(|x| x.as_str() == Some("generateContent")))
+                        .unwrap_or(true);
+                    if let (true, Some(n)) = (gen, m["name"].as_str()) {
+                        out.push(n.trim_start_matches("models/").to_string());
+                    }
+                }
+                match v["nextPageToken"].as_str() {
+                    Some(t) if !t.is_empty() => page = t.to_string(),
+                    _ => break,
+                }
+            }
+            _ => {
+                for m in v["data"].as_array().cloned().unwrap_or_default() {
+                    if let Some(id) = m["id"].as_str() {
+                        out.push(id.to_string());
+                    }
+                }
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Quick check that the proxy carries traffic: fetch a tiny Google page through it.
+pub fn test_proxy() -> Result<String> {
+    let agent = crate::net::api_agent(20);
+    let t0 = Instant::now();
+    let r = agent
+        .get("https://www.gstatic.com/generate_204")
+        .call()
+        .map_err(|e| anyhow!("proxy not working: {e}"))?;
+    Ok(format!("works (HTTP {}, {:.1} s)", r.status().as_u16(), t0.elapsed().as_secs_f32()))
 }

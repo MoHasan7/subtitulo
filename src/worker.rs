@@ -21,6 +21,8 @@ pub enum Event {
     DownloadProgress(String, f32),
     DownloadFailed(String, String),
     ProviderTest(usize, Result<String, String>),
+    Models(usize, Result<Vec<String>, String>),
+    ProxyTest(Result<String, String>),
     /// PC check: snapshot, and the selected episode's (id, length in minutes).
     Readiness(crate::hw::Snapshot, Option<(String, f32)>),
     /// Measured speed of an engine: seconds of audio per second of work.
@@ -357,6 +359,20 @@ fn walk(dir: &Path, out: &mut Vec<(PathBuf, u64)>) {
     }
 }
 
+pub fn fetch_models(ctx: Ctx, idx: usize, p: Provider) {
+    std::thread::spawn(move || {
+        let r = llm::fetch_models(&p).map_err(|e| format!("{e:#}"));
+        ctx.send(Event::Models(idx, r));
+    });
+}
+
+pub fn test_proxy(ctx: Ctx) {
+    std::thread::spawn(move || {
+        let r = llm::test_proxy().map_err(|e| format!("{e:#}"));
+        ctx.send(Event::ProxyTest(r));
+    });
+}
+
 pub fn test_provider(ctx: Ctx, idx: usize, p: Provider) {
     std::thread::spawn(move || {
         let r = llm::test_provider(&p).map_err(|e| format!("{e:#}"));
@@ -409,8 +425,11 @@ pub fn download_many(ctx: Ctx, label: String, files: Vec<(String, PathBuf, u64)>
 }
 
 fn download_file(ctx: &Ctx, label: &str, url: &str, dest: &Path) -> Result<()> {
-    let agent: ureq::Agent = ureq::Agent::config_builder().build().into();
+    let agent = crate::net::download_agent();
     let resp = agent.get(url).call()?;
+    if resp.status().as_u16() >= 400 {
+        anyhow::bail!("server answered HTTP {}", resp.status().as_u16());
+    }
     let total: u64 = resp.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).unwrap_or(0);
     let tmp = dest.with_extension("part");
     let mut f = std::fs::File::create(&tmp)?;

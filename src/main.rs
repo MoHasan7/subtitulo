@@ -8,6 +8,7 @@ mod hw;
 mod llm;
 mod local;
 mod media;
+mod net;
 mod rtl;
 mod series;
 mod stats;

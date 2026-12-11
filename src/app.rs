@@ -1,6 +1,6 @@
 //! The window.
 
-use crate::config::{models_dir, Engine, Profile, Provider, ProviderKind, Rotation, Settings};
+use crate::config::{models_dir, Engine, Profile, Provider, ProviderKind, ProxyKind, Rotation, Settings};
 use crate::rtl;
 use crate::series::{list_series, slug, Character, Episode, Memory, Series, Term};
 use crate::stats::{self, SpeakerStats};
@@ -9,7 +9,7 @@ use crate::worker::{self, Ctx, Event};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use eframe::egui::{self, Align, Color32, Layout, RichText, Sense};
 use egui_extras::{Column, TableBuilder};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -85,6 +85,14 @@ pub struct App {
 
     downloads: HashMap<String, f32>,
     provider_tests: HashMap<usize, Result<String, String>>,
+    /// Providers whose keys are shown in clear text.
+    show_keys: HashSet<usize>,
+    /// "Get models" running / last error per provider.
+    fetching: HashSet<usize>,
+    fetch_err: HashMap<usize, String>,
+    model_filter: HashMap<usize, String>,
+    proxy_test: Option<Result<String, String>>,
+    proxy_testing: bool,
     new_series: String,
     filter: String,
     rename: HashMap<String, String>,
@@ -110,6 +118,7 @@ impl App {
             }
         }
         s.save();
+        crate::net::apply(&s);
         crate::hw::set_low_priority(s.low_priority);
         let mut app = Self {
             series_ids: list_series(),
@@ -136,6 +145,12 @@ impl App {
             ctx: cc.egui_ctx.clone(),
             downloads: HashMap::new(),
             provider_tests: HashMap::new(),
+            show_keys: HashSet::new(),
+            fetching: HashSet::new(),
+            fetch_err: HashMap::new(),
+            model_filter: HashMap::new(),
+            proxy_test: None,
+            proxy_testing: false,
             new_series: String::new(),
             filter: String::new(),
             rename: HashMap::new(),
@@ -309,6 +324,27 @@ impl App {
                 }
                 Event::ProviderTest(i, r) => {
                     self.provider_tests.insert(i, r);
+                }
+                Event::Models(i, r) => {
+                    self.fetching.remove(&i);
+                    match r {
+                        Ok(list) => {
+                            self.fetch_err.remove(&i);
+                            if let Some(p) = self.s.providers.get_mut(i) {
+                                let n = list.len();
+                                p.models_cache = list;
+                                self.s.save();
+                                self.set_status(format!("{n} models found. Pick one from the list."), OK);
+                            }
+                        }
+                        Err(e) => {
+                            self.fetch_err.insert(i, e);
+                        }
+                    }
+                }
+                Event::ProxyTest(r) => {
+                    self.proxy_testing = false;
+                    self.proxy_test = Some(r);
                 }
                 Event::Readiness(snap, len) => {
                     self.checking = false;
@@ -1100,6 +1136,49 @@ impl App {
                 });
             });
 
+            card(ui, "Proxy (this app only)", |ui| {
+                ui.label(RichText::new("Like Telegram's proxy: only Subtitulo's internet traffic goes through it, the rest of Windows is untouched. Works with v2rayN / Nekoray / Hiddify local ports.").small().color(MUTED));
+                let before = (self.s.proxy_enabled, self.s.proxy_kind, self.s.proxy_host.clone(), self.s.proxy_port, self.s.proxy_user.clone(), self.s.proxy_pass.clone(), self.s.proxy_downloads);
+                ui.checkbox(&mut self.s.proxy_enabled, "Use a proxy");
+                ui.add_enabled_ui(self.s.proxy_enabled, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut self.s.proxy_kind, ProxyKind::Socks5, "SOCKS5");
+                        ui.radio_value(&mut self.s.proxy_kind, ProxyKind::Http, "HTTP");
+                        ui.label("Host");
+                        ui.add(egui::TextEdit::singleline(&mut self.s.proxy_host).desired_width(140.0));
+                        ui.label("Port");
+                        ui.add(egui::DragValue::new(&mut self.s.proxy_port).range(1..=65535));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("User (optional)");
+                        ui.add(egui::TextEdit::singleline(&mut self.s.proxy_user).desired_width(120.0));
+                        ui.label("Password");
+                        ui.add(egui::TextEdit::singleline(&mut self.s.proxy_pass).password(true).desired_width(120.0));
+                    });
+                    ui.checkbox(&mut self.s.proxy_downloads, "Use it for model downloads too");
+                    ui.horizontal(|ui| {
+                        if self.proxy_testing {
+                            ui.spinner();
+                        } else if ui.button("Test proxy").clicked() {
+                            self.proxy_testing = true;
+                            self.proxy_test = None;
+                            worker::test_proxy(self.wctx());
+                        }
+                        match &self.proxy_test {
+                            Some(Ok(m)) => { ui.label(RichText::new(m).color(OK)); }
+                            Some(Err(e)) => { ui.label(RichText::new(e).color(ERR)); }
+                            None => {}
+                        }
+                    });
+                });
+                let after = (self.s.proxy_enabled, self.s.proxy_kind, self.s.proxy_host.clone(), self.s.proxy_port, self.s.proxy_user.clone(), self.s.proxy_pass.clone(), self.s.proxy_downloads);
+                if before != after {
+                    crate::net::apply(&self.s);
+                    self.proxy_test = None;
+                    dirty = true;
+                }
+            });
+
             card(ui, "AI providers (top = first)", |ui| {
                 ui.label(RichText::new("Keys are tried in order. Out of quota, rate-limited or rejected keys are skipped automatically. Put several keys on separate lines.").small().color(MUTED));
                 let mut action: Option<(usize, &str)> = None;
@@ -1129,15 +1208,77 @@ impl App {
                         });
                         egui::Grid::new(("pgrid", k)).num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
                             ui.label("Base URL");
-                            dirty |= ui.add(egui::TextEdit::singleline(&mut p.base_url).desired_width(420.0)).changed();
+                            ui.horizontal(|ui| {
+                                dirty |= ui.add(egui::TextEdit::singleline(&mut p.base_url).desired_width(420.0)).changed();
+                                if ui.small_button("Paste").clicked() {
+                                    if let Some(t) = clip_get() { p.base_url = t.trim().to_string(); dirty = true; }
+                                }
+                                if ui.small_button("Default").on_hover_text(p.kind.default_base_url()).clicked() {
+                                    p.base_url = p.kind.default_base_url().to_string();
+                                    dirty = true;
+                                }
+                            });
                             ui.end_row();
                             ui.label("Model");
-                            dirty |= ui.add(egui::TextEdit::singleline(&mut p.model).desired_width(260.0)).changed();
+                            ui.horizontal(|ui| {
+                                dirty |= ui.add(egui::TextEdit::singleline(&mut p.model).desired_width(260.0)).changed();
+                                if ui.small_button("Paste").clicked() {
+                                    if let Some(t) = clip_get() { p.model = t.trim().trim_start_matches("models/").to_string(); dirty = true; }
+                                }
+                                if self.fetching.contains(&k) {
+                                    ui.spinner();
+                                } else if ui.small_button("Get models").on_hover_text("Ask the server which models this key can use").clicked() {
+                                    action = Some((k, "models"));
+                                }
+                                if !p.models_cache.is_empty() {
+                                    let filter = self.model_filter.entry(k).or_default();
+                                    egui::ComboBox::from_id_salt(("models", k))
+                                        .selected_text(format!("Pick ({})", p.models_cache.len()))
+                                        .height(400.0)
+                                        .show_ui(ui, |ui| {
+                                            ui.add(egui::TextEdit::singleline(filter).hint_text("filter, e.g. flash").desired_width(240.0));
+                                            let f = filter.to_lowercase();
+                                            for m in p.models_cache.iter().filter(|m| f.is_empty() || m.to_lowercase().contains(&f)) {
+                                                if ui.selectable_label(&p.model == m, m).clicked() {
+                                                    p.model = m.clone();
+                                                    dirty = true;
+                                                }
+                                            }
+                                        });
+                                }
+                            });
                             ui.end_row();
                             ui.label("API keys");
-                            dirty |= ui.add(egui::TextEdit::multiline(&mut p.keys).password(true).desired_rows(2).desired_width(420.0).hint_text("one key per line")).changed();
+                            let show = self.show_keys.contains(&k);
+                            ui.horizontal(|ui| {
+                                dirty |= ui.add(egui::TextEdit::multiline(&mut p.keys).password(!show).desired_rows(2).desired_width(420.0).hint_text("one key per line")).changed();
+                                ui.vertical(|ui| {
+                                    let mut sh = show;
+                                    if ui.checkbox(&mut sh, "Show").changed() {
+                                        if sh { self.show_keys.insert(k); } else { self.show_keys.remove(&k); }
+                                    }
+                                    if ui.small_button("Paste").on_hover_text("Adds the copied key on a new line").clicked() {
+                                        if let Some(t) = clip_get() {
+                                            for line in t.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                                                if !p.key_list().iter().any(|x| x == line) {
+                                                    if !p.keys.trim().is_empty() && !p.keys.ends_with('\n') { p.keys.push('\n'); }
+                                                    p.keys.push_str(line);
+                                                    p.keys.push('\n');
+                                                }
+                                            }
+                                            dirty = true;
+                                        }
+                                    }
+                                    if ui.small_button("Copy").clicked() {
+                                        clip_set(p.keys.trim());
+                                    }
+                                });
+                            });
                             ui.end_row();
                         });
+                        if let Some(e) = self.fetch_err.get(&k) {
+                            ui.label(RichText::new(format!("Get models: {e}")).color(ERR));
+                        }
                         if p.kind == ProviderKind::OpenAiCompatible {
                             dirty |= ui.checkbox(&mut p.json_mode, "Force JSON mode (turn off if the server rejects it)").changed();
                         }
@@ -1152,9 +1293,14 @@ impl App {
                 }
                 if let Some((k, a)) = action {
                     match a {
-                        "del" => { self.s.providers.remove(k); self.provider_tests.clear(); }
+                        "del" => { self.s.providers.remove(k); self.provider_tests.clear(); self.show_keys.clear(); self.fetch_err.clear(); self.model_filter.clear(); }
                         "up" => { self.s.providers.swap(k, k - 1); self.provider_tests.clear(); }
                         "down" => { self.s.providers.swap(k, k + 1); self.provider_tests.clear(); }
+                        "models" => {
+                            self.fetching.insert(k);
+                            self.fetch_err.remove(&k);
+                            worker::fetch_models(self.wctx(), k, self.s.providers[k].clone());
+                        }
                         _ => {
                             self.provider_tests.remove(&k);
                             worker::test_provider(self.wctx(), k, self.s.providers[k].clone());
@@ -1378,7 +1524,44 @@ fn speaker_color(s: &str) -> Color32 {
     palette[(h as usize) % palette.len()]
 }
 
+fn clip_get() -> Option<String> {
+    arboard::Clipboard::new().ok()?.get_text().ok().filter(|t| !t.is_empty())
+}
+
+fn clip_set(t: &str) {
+    if let Ok(mut c) = arboard::Clipboard::new() {
+        let _ = c.set_text(t.to_string());
+    }
+}
+
+/// Ctrl+C / Ctrl+X / Ctrl+V / Shift+Insert work whatever the keyboard layout is
+/// (with a Persian layout the letter keys don't arrive as C/X/V).
+fn fix_clipboard_keys(raw: &mut egui::RawInput) {
+    let has = |raw: &egui::RawInput, f: &dyn Fn(&egui::Event) -> bool| raw.events.iter().any(|e| f(e));
+    let mut add = Vec::new();
+    for e in &raw.events {
+        if let egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } = e {
+            let k = physical_key.unwrap_or(*key);
+            let ctrl = modifiers.command || modifiers.ctrl;
+            if (ctrl && !modifiers.shift && k == egui::Key::V) || (modifiers.shift && k == egui::Key::Insert) {
+                if !has(raw, &|e| matches!(e, egui::Event::Paste(_))) {
+                    if let Some(t) = clip_get() { add.push(egui::Event::Paste(t)); }
+                }
+            } else if ctrl && k == egui::Key::C && !has(raw, &|e| matches!(e, egui::Event::Copy)) {
+                add.push(egui::Event::Copy);
+            } else if ctrl && k == egui::Key::X && !has(raw, &|e| matches!(e, egui::Event::Cut)) {
+                add.push(egui::Event::Cut);
+            }
+        }
+    }
+    raw.events.extend(add);
+}
+
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        fix_clipboard_keys(raw_input);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll();
         self.maybe_check_pc();

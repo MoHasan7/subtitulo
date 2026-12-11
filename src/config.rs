@@ -30,7 +30,7 @@ impl ProviderKind {
     pub fn default_model(&self) -> &'static str {
         match self {
             ProviderKind::OpenAiCompatible => "gpt-4o-mini",
-            ProviderKind::Gemini => "gemini-2.5-flash",
+            ProviderKind::Gemini => "gemini-4-hydrogen",
             ProviderKind::Anthropic => "claude-sonnet-4-5",
         }
     }
@@ -47,6 +47,9 @@ pub struct Provider {
     pub enabled: bool,
     /// Send `response_format: json_object` (OpenAI-compatible only; some proxies reject it).
     pub json_mode: bool,
+    /// Model names the server listed last time ("Get models"). Kept between runs.
+    #[serde(default)]
+    pub models_cache: Vec<String>,
 }
 
 impl Provider {
@@ -59,6 +62,7 @@ impl Provider {
             keys: String::new(),
             enabled: true,
             json_mode: false,
+            models_cache: vec![],
         }
     }
     pub fn key_list(&self) -> Vec<String> {
@@ -76,6 +80,12 @@ pub enum Rotation {
     Failover,
     /// Use the next provider/key on every request, skipping ones that failed.
     RoundRobin,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProxyKind {
+    Http,
+    Socks5,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,6 +168,16 @@ pub struct Settings {
     pub explain_idioms: bool,
 
     pub last_series: Option<String>,
+
+    /// Built-in proxy for this app only (like Telegram's), so the whole PC needn't be tunnelled.
+    pub proxy_enabled: bool,
+    pub proxy_kind: ProxyKind,
+    pub proxy_host: String,
+    pub proxy_port: u16,
+    pub proxy_user: String,
+    pub proxy_pass: String,
+    /// Also send model downloads through the proxy.
+    pub proxy_downloads: bool,
 }
 
 impl Default for Settings {
@@ -202,6 +222,13 @@ impl Default for Settings {
             context_lines: 12,
             explain_idioms: true,
             last_series: None,
+            proxy_enabled: false,
+            proxy_kind: ProxyKind::Socks5,
+            proxy_host: "127.0.0.1".into(),
+            proxy_port: 10808,
+            proxy_user: String::new(),
+            proxy_pass: String::new(),
+            proxy_downloads: true,
         }
     }
 }
