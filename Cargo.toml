@@ -1,0 +1,39 @@
+[package]
+name = "subtitulo"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = ["diarize"]
+vulkan = ["whisper-rs/vulkan"]
+cuda = ["whisper-rs/cuda"]
+# Kept for build-script compatibility; sherpa-onnx (Parakeet, VAD, diarization) is always built in.
+diarize = []
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+egui_extras = "0.38"
+whisper-rs = "0.16"
+sherpa-rs = { version = "0.6", default-features = false, features = ["download-binaries", "sys"] }
+rfd = "0.18"
+ureq = { version = "3", features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+directories = "6"
+crossbeam-channel = "0.5"
+ar-reshaper = "1.5"
+unicode-bidi = "0.3"
+anyhow = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_System_Power", "Win32_Storage_FileSystem"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

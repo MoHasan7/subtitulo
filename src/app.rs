@@ -1,0 +1,1417 @@
+//! The window.
+
+use crate::config::{models_dir, Engine, Profile, Provider, ProviderKind, Rotation, Settings};
+use crate::rtl;
+use crate::series::{list_series, slug, Character, Episode, Memory, Series, Term};
+use crate::stats::{self, SpeakerStats};
+use crate::subs::{fmt_short, write_srt, SrtKind};
+use crate::worker::{self, Ctx, Event};
+use crossbeam_channel::{unbounded, Receiver, Sender};
+use eframe::egui::{self, Align, Color32, Layout, RichText, Sense};
+use egui_extras::{Column, TableBuilder};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+pub const ACCENT: Color32 = Color32::from_rgb(56, 189, 248);
+const MUTED: Color32 = Color32::from_rgb(140, 150, 165);
+const OK: Color32 = Color32::from_rgb(74, 222, 128);
+const WARN: Color32 = Color32::from_rgb(251, 191, 36);
+const ERR: Color32 = Color32::from_rgb(248, 113, 113);
+
+struct ModelDef {
+    label: &'static str,
+    file: &'static str,
+    url: &'static str,
+    size: &'static str,
+    hint: &'static str,
+}
+
+const WHISPER_MODELS: &[ModelDef] = &[
+    ModelDef { label: "Large v3 Turbo (Q5)", file: "ggml-large-v3-turbo-q5_0.bin", url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin", size: "574 MB", hint: "Best accuracy/speed. Recommended if you have ≥8 GB RAM." },
+    ModelDef { label: "Medium (Q5)", file: "ggml-medium-q5_0.bin", url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium-q5_0.bin", size: "539 MB", hint: "Slower than Turbo, similar size. Use only if Turbo struggles." },
+    ModelDef { label: "Small (Q5)", file: "ggml-small-q5_1.bin", url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin", size: "190 MB", hint: "For very weak laptops. Noticeably more mistakes on fast speech." },
+];
+const VAD_MODEL: ModelDef = ModelDef { label: "Silero VAD", file: "ggml-silero-v5.1.2.bin", url: "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin", size: "0.9 MB", hint: "Skips silence & music: faster, fewer hallucinations." };
+const SEG_MODEL: ModelDef = ModelDef { label: "Pyannote segmentation 3.0", file: "pyannote-segmentation-3.0.onnx", url: "https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0/resolve/main/model.onnx", size: "6 MB", hint: "Finds where each voice speaks." };
+const SILERO_ONNX: ModelDef = ModelDef { label: "Silero VAD (ONNX)", file: "silero_vad.onnx", url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx", size: "0.6 MB", hint: "Cuts the audio into sentences for Parakeet." };
+const HYMT_MODEL: ModelDef = ModelDef { label: "Hy-MT3 1.8B (Q4)", file: "Hy-MT3-1.8B-Q4_K_M.gguf", url: "https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF/resolve/main/Hy-MT3-1.8B-Q4_K_M.gguf", size: "≈1.2 GB", hint: "Offline translator, needs ~2.5 GB free RAM while translating." };
+const PARAKEET_DIR: &str = "parakeet-tdt-0.6b-v3-int8";
+const PARAKEET_LABEL: &str = "Parakeet TDT 0.6B v3";
+/// (file, url, MB) — individual files of the sherpa-onnx export on Hugging Face.
+const PARAKEET_FILES: &[(&str, &str, u64)] = &[
+    ("encoder.int8.onnx", "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/main/encoder.int8.onnx", 652),
+    ("decoder.int8.onnx", "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/main/decoder.int8.onnx", 12),
+    ("joiner.int8.onnx", "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/main/joiner.int8.onnx", 6),
+    ("tokens.txt", "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/main/tokens.txt", 1),
+];
+const EMB_MODEL: ModelDef = ModelDef { label: "3D-Speaker ERes2Net", file: "3dspeaker_eres2net_base_16k.onnx", url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx", size: "40 MB", hint: "Tells voices apart." };
+
+#[derive(PartialEq, Clone, Copy)]
+enum Tab {
+    Episode,
+    Speakers,
+    Memory,
+    Stats,
+    Settings,
+}
+
+pub struct App {
+    s: Settings,
+    series_ids: Vec<String>,
+    series: Option<Series>,
+    episodes: Vec<Episode>,
+    sel_ep: Option<usize>,
+    sel_cue: Option<usize>,
+    tab: Tab,
+
+    busy: bool,
+    progress: f32,
+    status: String,
+    status_color: Color32,
+    cancel: Arc<AtomicBool>,
+    pause: Arc<AtomicBool>,
+    hw: crate::hw::Hardware,
+    snap: Option<crate::hw::Snapshot>,
+    ep_minutes: HashMap<String, f32>,
+    checking: bool,
+    last_check: Option<std::time::Instant>,
+    moving: Option<f32>,
+    moved_to: Option<PathBuf>,
+    tx: Sender<Event>,
+    rx: Receiver<Event>,
+    ctx: egui::Context,
+
+    downloads: HashMap<String, f32>,
+    provider_tests: HashMap<usize, Result<String, String>>,
+    new_series: String,
+    filter: String,
+    rename: HashMap<String, String>,
+    stats_all: bool,
+    stats: Option<Vec<SpeakerStats>>,
+    stats_sel: usize,
+    queue: Vec<usize>,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let (tx, rx) = unbounded();
+        let mut s = Settings::load();
+        let hw = crate::hw::detect();
+        s.first_run(&hw);
+        // pick up models that are already on disk
+        if s.parakeet_dir.is_empty() && crate::asr::parakeet_files(&models_dir().join(PARAKEET_DIR).to_string_lossy()).is_some() {
+            s.parakeet_dir = models_dir().join(PARAKEET_DIR).to_string_lossy().to_string();
+        }
+        for (field, file) in [(&mut s.silero_onnx, SILERO_ONNX.file), (&mut s.local_mt_model, HYMT_MODEL.file)] {
+            if field.is_empty() && models_dir().join(file).exists() {
+                *field = models_dir().join(file).to_string_lossy().to_string();
+            }
+        }
+        s.save();
+        crate::hw::set_low_priority(s.low_priority);
+        let mut app = Self {
+            series_ids: list_series(),
+            series: None,
+            episodes: vec![],
+            sel_ep: None,
+            sel_cue: None,
+            tab: Tab::Episode,
+            busy: false,
+            progress: 0.0,
+            status: "Ready".into(),
+            status_color: MUTED,
+            cancel: Arc::new(AtomicBool::new(false)),
+            pause: Arc::new(AtomicBool::new(false)),
+            hw,
+            snap: None,
+            ep_minutes: HashMap::new(),
+            checking: false,
+            last_check: None,
+            moving: None,
+            moved_to: None,
+            tx,
+            rx,
+            ctx: cc.egui_ctx.clone(),
+            downloads: HashMap::new(),
+            provider_tests: HashMap::new(),
+            new_series: String::new(),
+            filter: String::new(),
+            rename: HashMap::new(),
+            stats_all: true,
+            stats: None,
+            stats_sel: 0,
+            queue: vec![],
+            s,
+        };
+        if let Some(id) = app.s.last_series.clone() {
+            app.open_series(&id);
+        }
+        if crate::asr::engine_ready(&app.s).is_err() {
+            app.tab = Tab::Settings;
+            app.set_status("Welcome! Download the Parakeet model (Speech recognition) and add an AI provider to begin.", ACCENT);
+        }
+        app
+    }
+
+    fn wctx(&self) -> Ctx {
+        Ctx { tx: self.tx.clone(), repaint: self.ctx.clone(), cancel: self.cancel.clone(), pause: self.pause.clone() }
+    }
+
+    fn set_status(&mut self, s: impl Into<String>, c: Color32) {
+        self.status = s.into();
+        self.status_color = c;
+    }
+
+    fn open_series(&mut self, id: &str) {
+        if let Some(s) = Series::open(id) {
+            self.episodes = s.list_episodes();
+            self.series = Some(s);
+            self.sel_ep = if self.episodes.is_empty() { None } else { Some(0) };
+            self.sel_cue = None;
+            self.stats = None;
+            self.s.last_series = Some(id.to_string());
+            self.s.save();
+        }
+    }
+
+    fn add_files(&mut self, paths: Vec<PathBuf>) {
+        let Some(series) = &self.series else {
+            self.set_status("Create or pick a series first.", WARN);
+            return;
+        };
+        for p in paths {
+            let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "episode".into());
+            let mut id = slug(&name);
+            while self.episodes.iter().any(|e| e.id == id) {
+                id.push('_');
+            }
+            let ep = Episode { id, name, source: p.to_string_lossy().to_string(), ..Default::default() };
+            series.save_episode(&ep);
+            self.episodes.push(ep);
+            self.queue.push(self.episodes.len() - 1);
+        }
+        self.sel_ep = Some(self.episodes.len().saturating_sub(1));
+        self.tab = Tab::Episode;
+        self.pump_queue();
+    }
+
+    /// Transcribe queued episodes one after another.
+    fn pump_queue(&mut self) {
+        if self.busy || self.queue.is_empty() {
+            return;
+        }
+        let i = self.queue.remove(0);
+        if i < self.episodes.len() {
+            self.start_process(i);
+        }
+    }
+
+    fn start_job(&mut self, msg: &str) -> Option<(Ctx, String)> {
+        if self.busy {
+            return None;
+        }
+        let id = self.series.as_ref()?.id.clone();
+        self.cancel.store(false, Ordering::Relaxed);
+        self.pause.store(false, Ordering::Relaxed);
+        self.busy = true;
+        self.progress = 0.0;
+        self.set_status(msg, ACCENT);
+        Some((self.wctx(), id))
+    }
+
+    fn start_process(&mut self, i: usize) {
+        let ep = self.episodes[i].clone();
+        if let Some((c, id)) = self.start_job(&format!("Processing {}…", ep.name)) {
+            worker::process(c, self.s.clone(), id, ep);
+        }
+    }
+
+    fn start_translate(&mut self, i: usize) {
+        let ep = self.episodes[i].clone();
+        if let Some((c, id)) = self.start_job("Translating…") {
+            worker::translate(c, self.s.clone(), id, ep, true);
+        }
+    }
+
+    fn start_memory(&mut self, i: usize) {
+        let ep = self.episodes[i].clone();
+        if let Some((c, id)) = self.start_job("Updating story memory…") {
+            worker::update_memory(c, self.s.clone(), id, ep);
+        }
+    }
+
+    fn save_current_episode(&mut self) {
+        if let (Some(s), Some(i)) = (&self.series, self.sel_ep) {
+            if let Some(e) = self.episodes.get(i) {
+                s.save_episode(e);
+            }
+        }
+    }
+
+    fn poll(&mut self) {
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                Event::Progress(p, m) => {
+                    self.progress = p;
+                    self.set_status(m, ACCENT);
+                }
+                Event::Episode(e) => {
+                    if let Some(x) = self.episodes.iter_mut().find(|x| x.id == e.id) {
+                        *x = e;
+                    }
+                    self.stats = None;
+                }
+                Event::Memory(m) => {
+                    if let Some(s) = &mut self.series {
+                        s.memory = m;
+                    }
+                }
+                Event::Done(m) => {
+                    self.busy = false;
+                    self.progress = 1.0;
+                    self.set_status(format!("{m}"), OK);
+                    self.pump_queue();
+                }
+                Event::Error(m) => {
+                    self.busy = false;
+                    self.set_status(format!("{m}"), ERR);
+                    self.pump_queue();
+                }
+                Event::DownloadProgress(l, p) => {
+                    self.downloads.insert(l, p);
+                }
+                Event::Downloaded(l, path) => {
+                    self.downloads.remove(&l);
+                    let p = path.to_string_lossy().to_string();
+                    if l == PARAKEET_LABEL {
+                        self.s.parakeet_dir = p;
+                    } else if l == SILERO_ONNX.label {
+                        self.s.silero_onnx = p;
+                    } else if l == HYMT_MODEL.label {
+                        self.s.local_mt_model = p;
+                    } else if l == VAD_MODEL.label {
+                        self.s.vad_model = p;
+                    } else if l == SEG_MODEL.label {
+                        self.s.seg_model = p;
+                    } else if l == EMB_MODEL.label {
+                        self.s.emb_model = p;
+                    } else {
+                        self.s.whisper_model = p;
+                    }
+                    self.s.save();
+                    self.set_status(format!("Downloaded {l}"), OK);
+                }
+                Event::DownloadFailed(l, e) => {
+                    self.downloads.remove(&l);
+                    self.set_status(format!("Download of {l} failed: {e}"), ERR);
+                }
+                Event::ProviderTest(i, r) => {
+                    self.provider_tests.insert(i, r);
+                }
+                Event::Readiness(snap, len) => {
+                    self.checking = false;
+                    if let Some((id, m)) = len {
+                        self.ep_minutes.insert(id, m);
+                    }
+                    // battery guard: pause a running job on low battery
+                    if self.busy && self.s.battery_guard && snap.on_battery == Some(true) && snap.battery_pct.map(|p| p < 25).unwrap_or(false) && !self.pause.load(Ordering::Relaxed) {
+                        self.pause.store(true, Ordering::Relaxed);
+                        self.set_status("Paused: battery below 25%. Plug in the charger and press Resume.", WARN);
+                    }
+                    self.snap = Some(snap);
+                }
+                Event::Speed(engine, v) => {
+                    let slot = match engine {
+                        Engine::Parakeet => &mut self.s.speed_parakeet,
+                        Engine::Whisper => &mut self.s.speed_whisper,
+                    };
+                    *slot = if *slot > 0.0 { *slot * 0.5 + v * 0.5 } else { v };
+                    self.s.save();
+                }
+                Event::DataMoveProgress(p) => self.moving = Some(p),
+                Event::DataMoved(r) => {
+                    self.moving = None;
+                    match r {
+                        Ok(p) => self.moved_to = Some(p),
+                        Err(e) => self.set_status(format!("Moving the data folder failed: {e}"), ERR),
+                    }
+                }
+            }
+        }
+    }
+
+    // ───────────────────────────── UI ─────────────────────────────
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Subtítulo").size(20.0).strong().color(ACCENT));
+            ui.label(RichText::new("").size(16.0));
+            ui.add_space(16.0);
+
+            let cur = self.series.as_ref().map(|s| s.memory.title.clone()).unwrap_or_else(|| "Choose a series…".into());
+            let mut pick: Option<String> = None;
+            egui::ComboBox::from_id_salt("series").selected_text(cur).width(200.0).show_ui(ui, |ui| {
+                for id in &self.series_ids {
+                    let title = Series::open(id).map(|s| s.memory.title).unwrap_or_else(|| id.clone());
+                    if ui.selectable_label(self.series.as_ref().map(|s| &s.id) == Some(id), title).clicked() {
+                        pick = Some(id.clone());
+                    }
+                }
+            });
+            if let Some(id) = pick {
+                self.open_series(&id);
+            }
+            ui.add(egui::TextEdit::singleline(&mut self.new_series).hint_text("New series name").desired_width(150.0));
+            if ui.add_enabled(!self.new_series.trim().is_empty(), egui::Button::new("+ Create")).clicked() {
+                let s = Series::create(self.new_series.trim());
+                let id = s.id.clone();
+                self.new_series.clear();
+                self.series_ids = list_series();
+                self.open_series(&id);
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                for (t, label) in [
+                    (Tab::Settings, "Settings"),
+                    (Tab::Stats, "Vocabulary"),
+                    (Tab::Memory, "Story memory"),
+                    (Tab::Speakers, "Speakers"),
+                    (Tab::Episode, "Episode"),
+                ] {
+                    if ui.selectable_label(self.tab == t, RichText::new(label).size(14.0)).clicked() {
+                        self.tab = t;
+                    }
+                }
+            });
+        });
+    }
+
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if self.busy {
+                ui.add(egui::Spinner::new());
+                ui.add(egui::ProgressBar::new(self.progress).desired_width(220.0).show_percentage());
+                let paused = self.pause.load(Ordering::Relaxed);
+                if ui.button(if paused { "Resume" } else { "Pause" }).on_hover_text("Pause frees the CPU completely; nothing is lost").clicked() {
+                    self.pause.store(!paused, Ordering::Relaxed);
+                    if !paused {
+                        self.set_status("Paused — the CPU is free. Press Resume to continue.", WARN);
+                    }
+                }
+                if ui.button("Stop").on_hover_text("Stops and keeps everything done so far; continue later").clicked() {
+                    self.pause.store(false, Ordering::Relaxed);
+                    self.cancel.store(true, Ordering::Relaxed);
+                    self.set_status("Stopping and saving progress…", WARN);
+                }
+            }
+            for (l, p) in &self.downloads {
+                ui.label(RichText::new(format!("{l}")).color(MUTED));
+                ui.add(egui::ProgressBar::new(*p).desired_width(120.0).show_percentage());
+            }
+            ui.label(RichText::new(&self.status).color(self.status_color));
+            if !self.queue.is_empty() {
+                ui.label(RichText::new(format!("· {} queued", self.queue.len())).color(MUTED));
+            }
+        });
+    }
+
+    fn episode_list(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("EPISODES").small().strong().color(MUTED));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.add_enabled(self.series.is_some(), egui::Button::new("+ Add")).on_hover_text("Video, audio or .srt — or drag files onto the window").clicked() {
+                    if let Some(files) = rfd::FileDialog::new()
+                        .add_filter("Media / subtitles", &["mkv", "mp4", "avi", "mov", "webm", "ts", "m4v", "mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "srt"])
+                        .pick_files()
+                    {
+                        self.add_files(files);
+                    }
+                }
+            });
+        });
+        ui.separator();
+        if self.series.is_none() {
+            ui.label(RichText::new("Create a series above to start.").color(MUTED));
+            return;
+        }
+        if self.episodes.is_empty() {
+            ui.add_space(20.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("").size(32.0).color(MUTED));
+                ui.label(RichText::new("Drop episodes here").color(MUTED));
+            });
+        }
+        let mut delete: Option<usize> = None;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for (i, e) in self.episodes.iter().enumerate() {
+                let sel = self.sel_ep == Some(i);
+                let n = e.cues.len();
+                let pct = if n > 0 { e.translated_upto * 100 / n } else { 0 };
+                let frame = egui::Frame::new()
+                    .inner_margin(8.0)
+                    .corner_radius(8.0)
+                    .fill(if sel { ACCENT.gamma_multiply(0.18) } else { Color32::TRANSPARENT });
+                let resp = frame
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new(&e.name).strong());
+                        ui.horizontal(|ui| {
+                            if n == 0 {
+                                ui.label(RichText::new("not transcribed").small().color(MUTED));
+                            } else {
+                                ui.label(RichText::new(format!("{n} lines")).small().color(MUTED));
+                                let c = if pct == 100 { OK } else if pct > 0 { WARN } else { MUTED };
+                                ui.label(RichText::new(format!("{pct}% translated")).small().color(c));
+                                if e.in_memory {
+                                    ui.label(RichText::new("").small()).on_hover_text("In story memory");
+                                }
+                            }
+                        });
+                    })
+                    .response
+                    .interact(Sense::click());
+                if resp.clicked() {
+                    self.sel_ep = Some(i);
+                    self.sel_cue = None;
+                    self.last_check = None;
+                }
+                resp.context_menu(|ui| {
+                    if ui.button("Remove from series").clicked() {
+                        delete = Some(i);
+                        ui.close();
+                    }
+                });
+            }
+        });
+        if let Some(i) = delete {
+            if !self.busy {
+                if let Some(s) = &self.series {
+                    s.delete_episode(&self.episodes[i]);
+                }
+                self.episodes.remove(i);
+                self.queue.clear();
+                self.sel_ep = None;
+            }
+        }
+    }
+
+    fn episode_tab(&mut self, ui: &mut egui::Ui) {
+        let Some(i) = self.sel_ep.filter(|&i| i < self.episodes.len()) else {
+            ui.centered_and_justified(|ui| {
+                ui.label(RichText::new("Add an episode (video, audio or SRT) to begin.").size(16.0).color(MUTED));
+            });
+            return;
+        };
+        let busy = self.busy;
+        let has_cues = !self.episodes[i].cues.is_empty();
+        let done = self.episodes[i].translated_upto >= self.episodes[i].cues.len() && has_cues;
+
+        ui.horizontal(|ui| {
+            ui.heading(&self.episodes[i].name);
+            ui.add_space(12.0);
+            let resumable = self.episodes[i].resumable();
+            let t_label = if resumable { "Continue transcription" } else if has_cues { "Re-transcribe" } else { "Transcribe" };
+            if ui.add_enabled(!busy, egui::Button::new(t_label)).clicked() {
+                self.start_process(i);
+            }
+            let tr_label = if self.episodes[i].translated_upto > 0 && !done { "Continue translation" } else { "Translate" };
+            if ui.add_enabled(!busy && has_cues, egui::Button::new(tr_label)).clicked() {
+                if done {
+                    self.episodes[i].translated_upto = 0;
+                }
+                self.start_translate(i);
+            }
+            if ui.add_enabled(!busy && has_cues, egui::Button::new("Update memory")).on_hover_text("Summarise this episode and learn characters & slang").clicked() {
+                self.start_memory(i);
+            }
+            ui.menu_button("Export", |ui| {
+                let ep = &self.episodes[i];
+                let base = PathBuf::from(&ep.source).with_extension("");
+                let save = |suffix: &str, content: String| {
+                    let fname = format!("{}{suffix}", base.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default());
+                    let mut dlg = rfd::FileDialog::new().set_file_name(&fname);
+                    if let Some(dir) = base.parent() {
+                        dlg = dlg.set_directory(dir);
+                    }
+                    if let Some(p) = dlg.save_file() {
+                        let _ = std::fs::write(p, format!("\u{feff}{content}"));
+                    }
+                };
+                if ui.button("Spanish .srt").clicked() {
+                    save(".es.srt", write_srt(&ep.cues, SrtKind::Spanish, false));
+                    ui.close();
+                }
+                if ui.button("Spanish .srt with speaker names").clicked() {
+                    save(".es.speakers.srt", write_srt(&ep.cues, SrtKind::Spanish, true));
+                    ui.close();
+                }
+                if ui.button("Translation .srt").clicked() {
+                    save(".fa.srt", write_srt(&ep.cues, SrtKind::Translation, false));
+                    ui.close();
+                }
+                if ui.button("Bilingual .srt (Spanish + translation)").clicked() {
+                    save(".es-fa.srt", write_srt(&ep.cues, SrtKind::Bilingual, false));
+                    ui.close();
+                }
+                if ui.button("Slang & idiom notes (.md)").clicked() {
+                    let mut md = format!("# {}\n\n", ep.name);
+                    for c in ep.cues.iter().filter(|c| !c.note.is_empty()) {
+                        md.push_str(&format!("**{}** [{}] {}\n\n> {}\n\n{}\n\n---\n\n", fmt_short(c.start_ms), c.speaker, c.text, c.translation, c.note));
+                    }
+                    save(".notes.md", md);
+                    ui.close();
+                }
+            });
+            if !self.episodes[i].audio.is_empty() {
+                let size = std::fs::metadata(&self.episodes[i].audio).map(|m| m.len()).unwrap_or(0);
+                ui.label(RichText::new(format!("{:.1} MB opus", size as f32 / 1e6)).small().color(MUTED));
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Search lines").desired_width(180.0));
+            });
+        });
+        ui.add_space(4.0);
+        if !busy && (!self.episodes[i].transcribed_fully() || !has_cues) {
+            self.readiness_box(ui, i);
+            ui.add_space(4.0);
+        }
+
+        if !has_cues {
+            ui.add_space(40.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("Press Transcribe. The audio is compressed to a small Opus file and recognised offline.").color(MUTED));
+            });
+            return;
+        }
+
+        // Detail editor for the selected line.
+        let mut changed = false;
+        if let Some(ci) = self.sel_cue.filter(|&c| c < self.episodes[i].cues.len()) {
+            egui::Panel::bottom("cue_detail").resizable(true).default_size(210.0).show(ui, |ui| {
+                ui.add_space(6.0);
+                let c = &mut self.episodes[i].cues[ci];
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("#{}  {} -> {}", ci + 1, fmt_short(c.start_ms), fmt_short(c.end_ms))).strong());
+                    ui.label("Speaker:");
+                    changed |= ui.add(egui::TextEdit::singleline(&mut c.speaker).desired_width(120.0)).changed();
+                    if !c.speaker_guess.is_empty() && c.speaker_guess != c.speaker {
+                        ui.label(RichText::new(format!("AI thinks: {}", c.speaker_guess)).color(MUTED));
+                    }
+                });
+                egui::Grid::new("cue_edit").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                    ui.label(RichText::new("Español").color(MUTED));
+                    changed |= ui.add(egui::TextEdit::multiline(&mut c.text).desired_rows(2).desired_width(f32::INFINITY)).changed();
+                    ui.end_row();
+                    ui.label(RichText::new("Translation").color(MUTED));
+                    ui.vertical(|ui| {
+                        ui.with_layout(Layout::top_down(Align::Max), |ui| {
+                            ui.label(RichText::new(rtl::visual_wrapped(&c.translation, 90)).size(16.0));
+                        });
+                        ui.collapsing("Edit translation", |ui| {
+                            changed |= ui.add(egui::TextEdit::multiline(&mut c.translation).desired_rows(2).desired_width(f32::INFINITY)).changed();
+                        });
+                    });
+                    ui.end_row();
+                    if !c.note.is_empty() {
+                        ui.label(RichText::new("Note").color(WARN));
+                        ui.with_layout(Layout::top_down(Align::Max), |ui| {
+                            ui.label(RichText::new(rtl::visual_wrapped(&c.note, 100)).color(Color32::from_rgb(230, 220, 180)));
+                        });
+                        ui.end_row();
+                    }
+                });
+            });
+        }
+        if changed {
+            self.save_current_episode();
+            self.stats = None;
+        }
+
+        // Lines table
+        let filter = self.filter.to_lowercase();
+        let rows: Vec<usize> = self.episodes[i]
+            .cues
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| filter.is_empty() || c.text.to_lowercase().contains(&filter) || c.translation.contains(&self.filter) || c.speaker.to_lowercase().contains(&filter))
+            .map(|(k, _)| k)
+            .collect();
+        let ep = &self.episodes[i];
+        let mut clicked: Option<usize> = None;
+        TableBuilder::new(ui)
+            .striped(true)
+            .sense(Sense::click())
+            .resizable(true)
+            .cell_layout(Layout::left_to_right(Align::Center))
+            .column(Column::exact(62.0))
+            .column(Column::initial(90.0).at_least(50.0))
+            .column(Column::initial(430.0).at_least(150.0).clip(true))
+            .column(Column::remainder().at_least(150.0).clip(true))
+            .header(24.0, |mut h| {
+                h.col(|ui| { ui.label(RichText::new("TIME").small().strong().color(MUTED)); });
+                h.col(|ui| { ui.label(RichText::new("SPEAKER").small().strong().color(MUTED)); });
+                h.col(|ui| { ui.label(RichText::new("ESPAÑOL").small().strong().color(MUTED)); });
+                h.col(|ui| { ui.label(RichText::new("TRANSLATION").small().strong().color(MUTED)); });
+            })
+            .body(|body| {
+                body.rows(34.0, rows.len(), |mut row| {
+                    let k = rows[row.index()];
+                    let c = &ep.cues[k];
+                    row.set_selected(self.sel_cue == Some(k));
+                    row.col(|ui| { ui.label(RichText::new(fmt_short(c.start_ms)).monospace().color(MUTED)); });
+                    row.col(|ui| { ui.label(RichText::new(&c.speaker).color(speaker_color(&c.speaker))); });
+                    row.col(|ui| {
+                        ui.add(egui::Label::new(&c.text).truncate());
+                    });
+                    row.col(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if !c.note.is_empty() {
+                                ui.label(RichText::new("").color(WARN));
+                            }
+                            ui.add(egui::Label::new(rtl::visual(&c.translation)).truncate());
+                        });
+                    });
+                    if row.response().clicked() {
+                        clicked = Some(k);
+                    }
+                });
+            });
+        if let Some(k) = clicked {
+            self.sel_cue = Some(k);
+        }
+    }
+
+    fn speakers_tab(&mut self, ui: &mut egui::Ui) {
+        let Some(i) = self.sel_ep.filter(|&i| i < self.episodes.len()) else {
+            ui.label("Pick an episode.");
+            return;
+        };
+        ui.heading(format!("Speakers in {}", self.episodes[i].name));
+        ui.label(RichText::new("Voices are detected per episode (S1, S2…). Give each one the character's name once; names carry into the vocabulary stats for the whole series.").color(MUTED));
+        ui.add_space(8.0);
+
+        let mut labels: Vec<(String, usize)> = Vec::new();
+        for c in &self.episodes[i].cues {
+            match labels.iter_mut().find(|(l, _)| *l == c.speaker) {
+                Some(x) => x.1 += 1,
+                None => labels.push((c.speaker.clone(), 1)),
+            }
+        }
+        labels.sort_by(|a, b| b.1.cmp(&a.1));
+        let guesses = crate::translate::speaker_suggestions(&self.episodes[i]);
+        let names: Vec<String> = self.series.as_ref().map(|s| s.memory.characters.iter().map(|c| c.name.clone()).collect()).unwrap_or_default();
+
+        let mut apply: Vec<(String, String)> = Vec::new();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            egui::Grid::new("spk").num_columns(5).striped(true).spacing([14.0, 8.0]).show(ui, |ui| {
+                ui.label(RichText::new("LABEL").small().strong().color(MUTED));
+                ui.label(RichText::new("LINES").small().strong().color(MUTED));
+                ui.label(RichText::new("SAMPLE").small().strong().color(MUTED));
+                ui.label(RichText::new("RENAME TO").small().strong().color(MUTED));
+                ui.label("");
+                ui.end_row();
+                for (label, n) in &labels {
+                    let shown = if label.is_empty() { "(none)" } else { label.as_str() };
+                    ui.label(RichText::new(shown).strong().color(speaker_color(label)));
+                    ui.label(n.to_string());
+                    let sample: Vec<String> = self.episodes[i].cues.iter().filter(|c| &c.speaker == label).take(2).map(|c| c.text.clone()).collect();
+                    ui.add(egui::Label::new(RichText::new(sample.join(" / ")).italics().color(MUTED)).truncate());
+                    let buf = self.rename.entry(label.clone()).or_default();
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(buf).desired_width(130.0).hint_text("Character"));
+                        egui::ComboBox::from_id_salt(("pick", label)).selected_text("").width(30.0).show_ui(ui, |ui| {
+                            for nm in &names {
+                                if ui.selectable_label(false, nm).clicked() {
+                                    *buf = nm.clone();
+                                }
+                            }
+                        });
+                        if let Some((_, g, votes)) = guesses.iter().find(|(s, _, _)| s == label) {
+                            if ui.small_button(format!("AI: {g} ({votes})")).on_hover_text("Use the AI's guess").clicked() {
+                                *buf = g.clone();
+                            }
+                        }
+                    });
+                    if ui.add_enabled(!buf.trim().is_empty(), egui::Button::new("Apply")).clicked() {
+                        apply.push((label.clone(), buf.trim().to_string()));
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+        if !apply.is_empty() {
+            for (from, to) in apply {
+                for c in self.episodes[i].cues.iter_mut().filter(|c| c.speaker == from) {
+                    c.speaker = to.clone();
+                }
+                self.rename.remove(&from);
+                if let Some(s) = &mut self.series {
+                    if !s.memory.characters.iter().any(|c| c.name.eq_ignore_ascii_case(&to)) {
+                        s.memory.characters.push(Character { name: to.clone(), ..Default::default() });
+                        s.save_memory();
+                    }
+                }
+            }
+            self.save_current_episode();
+            self.stats = None;
+        }
+    }
+
+    fn memory_tab(&mut self, ui: &mut egui::Ui) {
+        let Some(series) = &mut self.series else {
+            ui.label("Pick a series.");
+            return;
+        };
+        let m: &mut Memory = &mut series.memory;
+        let mut changed = false;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.heading("Story memory");
+            ui.label(RichText::new("Sent with every translation request. It grows automatically after each episode, and you can edit anything.").color(MUTED));
+            ui.add_space(8.0);
+            ui.label(RichText::new("Your notes (genre, setting, era, anything that helps)").strong());
+            changed |= ui.add(egui::TextEdit::multiline(&mut m.user_notes).desired_rows(2).desired_width(f32::INFINITY)).changed();
+            ui.add_space(6.0);
+            ui.label(RichText::new("Story so far").strong());
+            changed |= ui.add(egui::TextEdit::multiline(&mut m.synopsis).desired_rows(4).desired_width(f32::INFINITY)).changed();
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("Characters ({})", m.characters.len())).strong());
+                if ui.small_button("+").clicked() {
+                    m.characters.push(Character::default());
+                    changed = true;
+                }
+            });
+            let mut del = None;
+            egui::Grid::new("chars").num_columns(4).striped(true).spacing([8.0, 4.0]).show(ui, |ui| {
+                for (k, c) in m.characters.iter_mut().enumerate() {
+                    changed |= ui.add(egui::TextEdit::singleline(&mut c.name).desired_width(120.0).hint_text("Name")).changed();
+                    changed |= ui.add(egui::TextEdit::singleline(&mut c.description).desired_width(340.0).hint_text("Who they are")).changed();
+                    changed |= ui.add(egui::TextEdit::singleline(&mut c.speech_style).desired_width(260.0).hint_text("How they talk")).changed();
+                    if ui.small_button("Remove").clicked() {
+                        del = Some(k);
+                    }
+                    ui.end_row();
+                }
+            });
+            if let Some(k) = del {
+                m.characters.remove(k);
+                changed = true;
+            }
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("Glossary of Chilean expressions ({})", m.glossary.len())).strong());
+                if ui.small_button("+").clicked() {
+                    m.glossary.push(Term::default());
+                    changed = true;
+                }
+            });
+            let mut del = None;
+            egui::Grid::new("gloss").num_columns(4).striped(true).spacing([8.0, 4.0]).show(ui, |ui| {
+                for (k, t) in m.glossary.iter_mut().enumerate() {
+                    changed |= ui.add(egui::TextEdit::singleline(&mut t.term).desired_width(140.0)).changed();
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.set_min_width(260.0);
+                        ui.label(rtl::visual(&t.meaning));
+                    });
+                    ui.add(egui::Label::new(RichText::new(&t.example).italics().color(MUTED)).truncate());
+                    if ui.small_button("Remove").clicked() {
+                        del = Some(k);
+                    }
+                    ui.end_row();
+                }
+            });
+            if let Some(k) = del {
+                m.glossary.remove(k);
+                changed = true;
+            }
+
+            ui.add_space(10.0);
+            ui.label(RichText::new("Episode summaries").strong());
+            for (name, sum) in &m.episode_summaries {
+                ui.collapsing(name, |ui| {
+                    ui.label(sum);
+                });
+            }
+        });
+        if changed {
+            series.save_memory();
+        }
+    }
+
+    fn stats_tab(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.heading("Character vocabulary");
+            ui.add_space(12.0);
+            if ui.radio_value(&mut self.stats_all, true, "Whole series").changed() | ui.radio_value(&mut self.stats_all, false, "This episode").changed() {
+                self.stats = None;
+            }
+            if ui.button("Export CSV").clicked() {
+                if let Some(st) = &self.stats {
+                    if let Some(p) = rfd::FileDialog::new().set_file_name("vocabulary.csv").save_file() {
+                        let _ = std::fs::write(p, format!("\u{feff}{}", stats::to_csv(st)));
+                    }
+                }
+            }
+        });
+        if self.stats.is_none() {
+            let eps: Vec<&Episode> = if self.stats_all {
+                self.episodes.iter().collect()
+            } else {
+                self.sel_ep.and_then(|i| self.episodes.get(i)).into_iter().collect()
+            };
+            self.stats = Some(stats::compute(&eps, 60));
+            self.stats_sel = 0;
+        }
+        let st = self.stats.as_ref().unwrap();
+        if st.is_empty() {
+            ui.label(RichText::new("No transcribed lines yet.").color(MUTED));
+            return;
+        }
+        ui.add_space(6.0);
+        egui::Panel::left("stats_people").resizable(false).default_size(190.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                for (k, s) in st.iter().enumerate() {
+                    if ui
+                        .selectable_label(self.stats_sel == k, RichText::new(format!("{}  ·  {} words", s.speaker, s.words)).color(speaker_color(&s.speaker)))
+                        .clicked()
+                    {
+                        self.stats_sel = k;
+                    }
+                }
+            });
+        });
+        let s = &st[self.stats_sel.min(st.len() - 1)];
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.label(RichText::new(format!("{} — {} lines, {} words", s.speaker, s.lines, s.words)).size(16.0).strong());
+            ui.add_space(6.0);
+            let chips = |ui: &mut egui::Ui, title: &str, v: &[(String, usize)], color: Color32| {
+                ui.label(RichText::new(title).strong());
+                ui.horizontal_wrapped(|ui| {
+                    for (w, n) in v {
+                        egui::Frame::new().fill(color.gamma_multiply(0.15)).corner_radius(12.0).inner_margin(egui::Margin::symmetric(8, 3)).show(ui, |ui| {
+                            ui.label(RichText::new(format!("{w}  {n}")).color(color));
+                        });
+                    }
+                });
+                ui.add_space(10.0);
+            };
+            if !s.chilean.is_empty() {
+                chips(ui, " Chilean slang", &s.chilean, WARN);
+            }
+            chips(ui, "Most used words", &s.top, ACCENT);
+            if !s.bigrams.is_empty() {
+                chips(ui, "Repeated phrases", &s.bigrams, OK);
+            }
+        });
+    }
+
+    fn settings_tab(&mut self, ui: &mut egui::Ui) {
+        let mut dirty = false;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            card(ui, "Storage (no install needed)", |ui| {
+                let dir = crate::config::data_dir();
+                let free = self.snap.as_ref().and_then(|x| x.disk_free_gb);
+                ui.horizontal(|ui| {
+                    ui.label("Data folder:");
+                    ui.label(RichText::new(dir.display().to_string()).monospace().color(ACCENT));
+                    if let Some(f) = free {
+                        ui.label(RichText::new(format!("{f:.1} GB free")).color(if f < 5.0 { WARN } else { MUTED }));
+                    }
+                });
+                ui.label(RichText::new("Models, compressed audio, episodes, settings and all temporary files are kept only here. Subtitulo writes nothing big anywhere else.").small().color(MUTED));
+                let on_c = dir.to_string_lossy().to_uppercase().starts_with("C:");
+                if on_c {
+                    ui.label(RichText::new("This folder is on drive C:. If C: is short on space, move it to another drive.").color(WARN));
+                }
+                ui.horizontal(|ui| {
+                    if let Some(p) = self.moving {
+                        ui.label("Moving…");
+                        ui.add(egui::ProgressBar::new(p).desired_width(200.0).show_percentage());
+                    } else if ui.add_enabled(!self.busy && self.downloads.is_empty(), egui::Button::new("Move to another folder…")).clicked() {
+                        if let Some(to) = rfd::FileDialog::new().set_title("Choose where Subtitulo keeps its data (e.g. D:\\Subtitulo-data)").pick_folder() {
+                            self.moving = Some(0.0);
+                            worker::move_data(self.wctx(), self.s.clone(), to);
+                        }
+                    }
+                    if ui.small_button("Open folder").clicked() {
+                        let _ = open_in_explorer(&dir);
+                    }
+                });
+            });
+
+            card(ui, "Performance (laptop-friendly)", |ui| {
+                ui.label(RichText::new(format!(
+                    "This PC: {} CPU threads, {:.0} GB RAM. The graphics card is not used unless you turn it on below.",
+                    self.hw.logical_cores, self.hw.ram_gb
+                )).color(MUTED));
+                ui.horizontal(|ui| {
+                    for p in [Profile::Eco, Profile::Balanced, Profile::Fast] {
+                        if ui.radio(self.s.profile == p, p.label()).clicked() {
+                            self.s.apply_profile(p, &self.hw);
+                            crate::hw::set_low_priority(self.s.low_priority);
+                            dirty = true;
+                        }
+                    }
+                    if self.s.profile == Profile::Custom {
+                        ui.label(RichText::new("Custom").color(WARN));
+                    }
+                });
+                ui.label(RichText::new("Eco keeps the laptop cool and quiet: few CPU threads, short rests between pieces, low priority. Slower, but you can keep using the PC.").small().color(MUTED));
+                let mut custom = false;
+                ui.horizontal(|ui| {
+                    ui.label("CPU threads");
+                    custom |= ui.add(egui::Slider::new(&mut self.s.threads, 1..=self.hw.logical_cores.max(2) as i32)).changed();
+                    ui.label("Rest after each piece");
+                    custom |= ui.add(egui::Slider::new(&mut self.s.rest_pct, 0..=100).suffix("%")).on_hover_text("40% = rest 4 s after every 10 s of work").changed();
+                });
+                ui.horizontal(|ui| {
+                    if ui.checkbox(&mut self.s.low_priority, "Low priority (Windows stays smooth)").changed() {
+                        crate::hw::set_low_priority(self.s.low_priority);
+                        custom = true;
+                    }
+                    custom |= ui.checkbox(&mut self.s.use_gpu, "Use GPU for Whisper (Vulkan)").on_hover_text("Off is recommended for weak or old graphics cards").changed();
+                });
+                dirty |= ui.checkbox(&mut self.s.battery_guard, "Pause automatically on battery below 25%").changed();
+                if custom {
+                    self.s.profile = Profile::Custom;
+                    dirty = true;
+                }
+            });
+
+            card(ui, "Speech recognition (offline)", |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Engine:");
+                    dirty |= ui.radio_value(&mut self.s.engine, Engine::Parakeet, "Parakeet v3 (recommended: fast on CPU, light)").changed();
+                    dirty |= ui.radio_value(&mut self.s.engine, Engine::Whisper, "Whisper").changed();
+                });
+                ui.add_space(4.0);
+                if self.s.engine == Engine::Parakeet {
+                    self.parakeet_row(ui);
+                    self.model_row(ui, &SILERO_ONNX, &self.s.silero_onnx.clone());
+                    ui.label(RichText::new("Parakeet understands Spanish well and needs about 2 GB RAM. It can't take hints, so character names may be misspelled; the AI translator fixes most of them.").small().color(MUTED));
+                } else {
+                    for m in WHISPER_MODELS {
+                        self.model_row(ui, m, &self.s.whisper_model.clone());
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("Model file:");
+                        ui.add(egui::Label::new(RichText::new(if self.s.whisper_model.is_empty() { "none" } else { &self.s.whisper_model }).monospace().color(MUTED)).truncate());
+                        if ui.small_button("Browse…").clicked() {
+                            if let Some(p) = rfd::FileDialog::new().add_filter("ggml model", &["bin"]).pick_file() {
+                                self.s.whisper_model = p.to_string_lossy().to_string();
+                                dirty = true;
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Beam size");
+                        dirty |= ui.add(egui::Slider::new(&mut self.s.beam_size, 1..=5)).on_hover_text("1 = fastest. 5 = slightly more accurate, much slower.").changed();
+                    });
+                    dirty |= ui.checkbox(&mut self.s.use_vad, "Skip silence & music (VAD)").changed();
+                    self.model_row(ui, &VAD_MODEL, &self.s.vad_model.clone());
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Max characters per subtitle");
+                    dirty |= ui.add(egui::Slider::new(&mut self.s.max_line_chars, 0..=120)).changed();
+                });
+            });
+
+            card(ui, "Offline translation (backup)", |ui| {
+                dirty |= ui.checkbox(&mut self.s.local_mt_enabled, "When no online key is left, continue with the offline model").changed();
+                self.model_row(ui, &HYMT_MODEL, &self.s.local_mt_model.clone());
+                ui.horizontal(|ui| {
+                    ui.label("llama-server:");
+                    match crate::local::find_server(&self.s) {
+                        Some(p) => ui.label(RichText::new(format!("{}", p.display())).color(OK)),
+                        None => ui.label(RichText::new("not found (comes in the 'llama' folder of the release zip)").color(WARN)),
+                    };
+                    if ui.small_button("Browse…").clicked() {
+                        if let Some(p) = rfd::FileDialog::new().pick_file() {
+                            self.s.llama_server = p.to_string_lossy().to_string();
+                            dirty = true;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Threads");
+                    dirty |= ui.add(egui::Slider::new(&mut self.s.local_mt_threads, 1..=self.hw.logical_cores.max(2) as i32)).changed();
+                });
+                ui.label(RichText::new("Runs on the CPU only, starts when needed and closes right after. Plain translation: no slang notes and no story-memory updates.").small().color(MUTED));
+            });
+
+            card(ui, "Speaker detection (offline)", |ui| {
+                if !crate::diar::available() {
+                    ui.label(RichText::new("This build has no diarization. Build with --features diarize.").color(WARN));
+                }
+                dirty |= ui.checkbox(&mut self.s.diarize, "Detect who is speaking").changed();
+                self.model_row(ui, &SEG_MODEL, &self.s.seg_model.clone());
+                self.model_row(ui, &EMB_MODEL, &self.s.emb_model.clone());
+                ui.horizontal(|ui| {
+                    ui.label("Number of speakers");
+                    dirty |= ui.add(egui::DragValue::new(&mut self.s.num_speakers).range(0..=30)).changed();
+                    ui.label(RichText::new("0 = automatic").color(MUTED));
+                    ui.label("  Threshold");
+                    dirty |= ui.add(egui::Slider::new(&mut self.s.diar_threshold, 0.3..=0.9)).on_hover_text("Higher = fewer, merged speakers").changed();
+                });
+            });
+
+            card(ui, "Audio", |ui| {
+                let found = crate::media::find_ffmpeg(&self.s.ffmpeg_path);
+                ui.horizontal(|ui| {
+                    ui.label("ffmpeg:");
+                    match &found {
+                        Some(p) => ui.label(RichText::new(format!("{}", p.display())).color(OK)),
+                        None => ui.label(RichText::new("not found — put ffmpeg.exe next to Subtitulo.exe").color(ERR)),
+                    };
+                    if ui.small_button("Browse…").clicked() {
+                        if let Some(p) = rfd::FileDialog::new().pick_file() {
+                            self.s.ffmpeg_path = p.to_string_lossy().to_string();
+                            dirty = true;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Opus bitrate (kbps)");
+                    dirty |= ui.add(egui::Slider::new(&mut self.s.opus_kbps, 12..=48)).on_hover_text("24 kbps mono ≈ 10 MB/hour and is transparent for speech").changed();
+                });
+            });
+
+            card(ui, "Translation", |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Translate into");
+                    dirty |= ui.add(egui::TextEdit::singleline(&mut self.s.target_lang).desired_width(200.0)).changed();
+                });
+                dirty |= ui.checkbox(&mut self.s.explain_idioms, "Explain slang & idioms in notes").changed();
+                ui.horizontal(|ui| {
+                    ui.label("Lines per request");
+                    dirty |= ui.add(egui::Slider::new(&mut self.s.chunk_lines, 10..=80)).changed();
+                    ui.label("Context lines");
+                    dirty |= ui.add(egui::Slider::new(&mut self.s.context_lines, 0..=40)).changed();
+                });
+                ui.horizontal(|ui| {
+                    ui.label("When a key fails:");
+                    dirty |= ui.radio_value(&mut self.s.rotation, Rotation::Failover, "Use next (failover)").changed();
+                    dirty |= ui.radio_value(&mut self.s.rotation, Rotation::RoundRobin, "Rotate every request").changed();
+                });
+            });
+
+            card(ui, "AI providers (top = first)", |ui| {
+                ui.label(RichText::new("Keys are tried in order. Out of quota, rate-limited or rejected keys are skipped automatically. Put several keys on separate lines.").small().color(MUTED));
+                let mut action: Option<(usize, &str)> = None;
+                let n = self.s.providers.len();
+                for (k, p) in self.s.providers.iter_mut().enumerate() {
+                    egui::Frame::new().stroke(egui::Stroke::new(1.0, Color32::from_gray(60))).corner_radius(8.0).inner_margin(10.0).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            dirty |= ui.checkbox(&mut p.enabled, "").changed();
+                            dirty |= ui.add(egui::TextEdit::singleline(&mut p.name).desired_width(160.0)).changed();
+                            let before = p.kind;
+                            egui::ComboBox::from_id_salt(("kind", k)).selected_text(p.kind.label()).show_ui(ui, |ui| {
+                                for kind in [ProviderKind::OpenAiCompatible, ProviderKind::Gemini, ProviderKind::Anthropic] {
+                                    ui.selectable_value(&mut p.kind, kind, kind.label());
+                                }
+                            });
+                            if before != p.kind {
+                                p.base_url = p.kind.default_base_url().into();
+                                p.model = p.kind.default_model().into();
+                                dirty = true;
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.small_button("Remove").clicked() { action = Some((k, "del")); }
+                                if ui.add_enabled(k + 1 < n, egui::Button::new("Down").small()).clicked() { action = Some((k, "down")); }
+                                if ui.add_enabled(k > 0, egui::Button::new("Up").small()).clicked() { action = Some((k, "up")); }
+                                if ui.small_button("Test").clicked() { action = Some((k, "test")); }
+                            });
+                        });
+                        egui::Grid::new(("pgrid", k)).num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                            ui.label("Base URL");
+                            dirty |= ui.add(egui::TextEdit::singleline(&mut p.base_url).desired_width(420.0)).changed();
+                            ui.end_row();
+                            ui.label("Model");
+                            dirty |= ui.add(egui::TextEdit::singleline(&mut p.model).desired_width(260.0)).changed();
+                            ui.end_row();
+                            ui.label("API keys");
+                            dirty |= ui.add(egui::TextEdit::multiline(&mut p.keys).password(true).desired_rows(2).desired_width(420.0).hint_text("one key per line")).changed();
+                            ui.end_row();
+                        });
+                        if p.kind == ProviderKind::OpenAiCompatible {
+                            dirty |= ui.checkbox(&mut p.json_mode, "Force JSON mode (turn off if the server rejects it)").changed();
+                        }
+                        if let Some(r) = self.provider_tests.get(&k) {
+                            match r {
+                                Ok(m) => ui.label(RichText::new(format!("works: {m}")).color(OK)),
+                                Err(e) => ui.label(RichText::new(format!("{e}")).color(ERR)),
+                            };
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+                if let Some((k, a)) = action {
+                    match a {
+                        "del" => { self.s.providers.remove(k); self.provider_tests.clear(); }
+                        "up" => { self.s.providers.swap(k, k - 1); self.provider_tests.clear(); }
+                        "down" => { self.s.providers.swap(k, k + 1); self.provider_tests.clear(); }
+                        _ => {
+                            self.provider_tests.remove(&k);
+                            worker::test_provider(self.wctx(), k, self.s.providers[k].clone());
+                        }
+                    }
+                    dirty = true;
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Add:");
+                    for (label, kind, url, model) in [
+                        ("OpenAI", ProviderKind::OpenAiCompatible, "https://api.openai.com/v1", "gpt-4.1-mini"),
+                        ("Gemini", ProviderKind::Gemini, "", ""),
+                        ("Anthropic", ProviderKind::Anthropic, "", ""),
+                        ("OpenRouter", ProviderKind::OpenAiCompatible, "https://openrouter.ai/api/v1", "google/gemini-2.5-flash"),
+                        ("DeepSeek", ProviderKind::OpenAiCompatible, "https://api.deepseek.com/v1", "deepseek-chat"),
+                        ("Groq", ProviderKind::OpenAiCompatible, "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"),
+                        ("Ollama (local)", ProviderKind::OpenAiCompatible, "http://localhost:11434/v1", "qwen2.5:7b"),
+                        ("Custom", ProviderKind::OpenAiCompatible, "https://", ""),
+                    ] {
+                        if ui.button(label).clicked() {
+                            let mut p = Provider::new(kind);
+                            p.name = label.to_string();
+                            if !url.is_empty() { p.base_url = url.to_string(); }
+                            if !model.is_empty() { p.model = model.to_string(); }
+                            self.s.providers.push(p);
+                            dirty = true;
+                        }
+                    }
+                });
+            });
+            ui.label(RichText::new(format!("Data folder: {}", crate::config::data_dir().display())).small().color(MUTED));
+        });
+        if dirty {
+            self.s.save();
+        }
+    }
+
+    /// Re-check CPU/RAM/battery/disk every 20 s when idle (every 60 s during a job,
+    /// for the battery guard).
+    fn maybe_check_pc(&mut self) {
+        let every = if self.busy { 60 } else { 20 };
+        let due = self.last_check.map(|t| t.elapsed().as_secs() >= every).unwrap_or(true);
+        if due && !self.checking {
+            self.checking = true;
+            self.last_check = Some(std::time::Instant::now());
+            let ep = self.sel_ep.and_then(|i| self.episodes.get(i)).filter(|e| !self.ep_minutes.contains_key(&e.id) && !e.source.to_lowercase().ends_with(".srt")).cloned();
+            worker::check_ready(self.wctx(), self.s.clone(), ep);
+        }
+        self.ctx.request_repaint_after(std::time::Duration::from_secs(every));
+    }
+
+    /// Rough minutes this PC needs for `audio_min` minutes of audio with the current settings.
+    fn estimate_minutes(&self, audio_min: f32) -> (f32, bool) {
+        let (measured, guess) = match self.s.engine {
+            // first-run guesses for a 4-core laptop CPU; replaced by real measurements
+            Engine::Parakeet => (self.s.speed_parakeet, 1.4 * self.s.threads as f32),
+            Engine::Whisper => (self.s.speed_whisper, 0.25 * self.s.threads as f32),
+        };
+        if measured > 0.0 {
+            (audio_min / measured, true)
+        } else {
+            (audio_min / guess.max(0.2) * (1.0 + self.s.rest_pct as f32 / 100.0), false)
+        }
+    }
+
+    fn readiness_box(&mut self, ui: &mut egui::Ui, i: usize) {
+        let Some(snap) = self.snap.clone() else {
+            ui.label(RichText::new("Checking the PC…").small().color(MUTED));
+            return;
+        };
+        let need_ram = if self.s.engine == Engine::Parakeet { 2.2 } else { 1.5 };
+        let (verdict, why) = crate::hw::advise(&snap, need_ram, 0.5);
+        let (col, title) = match verdict {
+            crate::hw::Verdict::Good => (OK, "Ready"),
+            crate::hw::Verdict::Caution => (WARN, "OK, with a note"),
+            crate::hw::Verdict::Wait => (ERR, "Better wait"),
+        };
+        egui::Frame::new().stroke(egui::Stroke::new(1.0, col.gamma_multiply(0.6))).corner_radius(8.0).inner_margin(8.0).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(title).strong().color(col));
+                let mut facts = vec![];
+                if let Some(c) = snap.cpu_busy { facts.push(format!("CPU {c:.0}% busy")); }
+                if let Some(r) = snap.ram_free_gb { facts.push(format!("{r:.1} GB RAM free")); }
+                if let Some(d) = snap.disk_free_gb { facts.push(format!("{d:.0} GB free on data drive")); }
+                match (snap.on_battery, snap.battery_pct) {
+                    (Some(true), Some(p)) => facts.push(format!("battery {p}%")),
+                    (Some(false), _) => facts.push("charger connected".into()),
+                    _ => {}
+                }
+                ui.label(RichText::new(facts.join("  ·  ")).small().color(MUTED));
+            });
+            for w in &why {
+                ui.label(RichText::new(w).small());
+            }
+            let ep = &self.episodes[i];
+            if let Some(&m) = self.ep_minutes.get(&ep.id) {
+                let left = (m - ep.asr_done_ms as f32 / 60_000.0).max(0.0);
+                let (est, measured) = self.estimate_minutes(left);
+                ui.label(RichText::new(format!(
+                    "{left:.0} min of audio to transcribe: about {} on this PC with {} ({}).",
+                    fmt_minutes(est),
+                    self.s.profile.label().split(' ').next().unwrap_or(""),
+                    if measured { "based on your previous runs" } else { "rough guess until the first run" }
+                )).small().color(ACCENT));
+            }
+        });
+    }
+
+    fn parakeet_row(&mut self, ui: &mut egui::Ui) {
+        let dir = models_dir().join(PARAKEET_DIR);
+        let have = crate::asr::parakeet_files(&dir.to_string_lossy()).is_some();
+        let active = have && PathBuf::from(&self.s.parakeet_dir) == dir;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(if active { "In use" } else { "·" }).color(if active { OK } else { MUTED }));
+            ui.label(RichText::new(PARAKEET_LABEL).strong());
+            ui.label(RichText::new("≈ 670 MB").color(MUTED));
+            if let Some(p) = self.downloads.get(PARAKEET_LABEL) {
+                ui.add(egui::ProgressBar::new(*p).desired_width(140.0).show_percentage());
+            } else if have {
+                if !active && ui.small_button("Use").clicked() {
+                    self.s.parakeet_dir = dir.to_string_lossy().to_string();
+                    self.s.save();
+                }
+            } else if ui.small_button("Download").clicked() {
+                let _ = std::fs::create_dir_all(&dir);
+                self.downloads.insert(PARAKEET_LABEL.to_string(), 0.0);
+                let files = PARAKEET_FILES.iter().map(|(f, u, mb)| (u.to_string(), dir.join(f), *mb)).collect();
+                worker::download_many(self.wctx(), PARAKEET_LABEL.to_string(), files, dir.clone());
+            }
+            ui.label(RichText::new("NVIDIA's multilingual model, int8. Spanish is one of its 25 languages.").small().color(MUTED));
+        });
+    }
+
+    fn model_row(&mut self, ui: &mut egui::Ui, m: &ModelDef, current: &str) {
+        let dest = models_dir().join(m.file);
+        let have = dest.exists();
+        let active = !current.is_empty() && PathBuf::from(current) == dest;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(if active { "In use" } else { "·" }).color(if active { OK } else { MUTED }));
+            ui.label(RichText::new(m.label).strong());
+            ui.label(RichText::new(m.size).color(MUTED));
+            if let Some(p) = self.downloads.get(m.label) {
+                ui.add(egui::ProgressBar::new(*p).desired_width(140.0).show_percentage());
+            } else if have {
+                if !active && ui.small_button("Use").clicked() {
+                    let p = dest.to_string_lossy().to_string();
+                    if m.file == SILERO_ONNX.file {
+                        self.s.silero_onnx = p;
+                    } else if m.file == HYMT_MODEL.file {
+                        self.s.local_mt_model = p;
+                    } else if m.file == VAD_MODEL.file {
+                        self.s.vad_model = p;
+                    } else if m.file == SEG_MODEL.file {
+                        self.s.seg_model = p;
+                    } else if m.file == EMB_MODEL.file {
+                        self.s.emb_model = p;
+                    } else {
+                        self.s.whisper_model = p;
+                    }
+                    self.s.save();
+                }
+            } else if ui.small_button("Download").clicked() {
+                self.downloads.insert(m.label.to_string(), 0.0);
+                worker::download(self.wctx(), m.label.to_string(), m.url.to_string(), dest.clone());
+            }
+            ui.label(RichText::new(m.hint).small().color(MUTED));
+        });
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        crate::local::stop();
+    }
+}
+
+fn open_in_explorer(dir: &std::path::Path) -> std::io::Result<()> {
+    let prog = if cfg!(windows) { "explorer" } else { "xdg-open" };
+    std::process::Command::new(prog).arg(dir).spawn().map(|_| ())
+}
+
+fn fmt_minutes(m: f32) -> String {
+    if m < 1.5 {
+        "1 minute".into()
+    } else if m < 90.0 {
+        format!("{:.0} minutes", m)
+    } else {
+        format!("{:.1} hours", m / 60.0)
+    }
+}
+
+fn card(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(ui.visuals().faint_bg_color)
+        .corner_radius(10.0)
+        .inner_margin(14.0)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(title).size(15.0).strong().color(ACCENT));
+            ui.add_space(6.0);
+            add(ui);
+        });
+    ui.add_space(10.0);
+}
+
+fn speaker_color(s: &str) -> Color32 {
+    if s.is_empty() {
+        return MUTED;
+    }
+    let palette = [
+        Color32::from_rgb(96, 165, 250),
+        Color32::from_rgb(244, 114, 182),
+        Color32::from_rgb(52, 211, 153),
+        Color32::from_rgb(251, 146, 60),
+        Color32::from_rgb(167, 139, 250),
+        Color32::from_rgb(250, 204, 21),
+        Color32::from_rgb(45, 212, 191),
+        Color32::from_rgb(248, 113, 113),
+    ];
+    let h = s.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+    palette[(h as usize) % palette.len()]
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.poll();
+        self.maybe_check_pc();
+        if let Some(p) = self.moved_to.clone() {
+            #[allow(deprecated)]
+            let modal_id = egui::Id::new("moved");
+            egui::Modal::new(modal_id).show(ui.ctx(), |ui| {
+                ui.heading("Data folder moved");
+                ui.label(format!("Everything now lives in:\n{}", p.display()));
+                ui.label("Subtitulo will close now. Open it again to continue.");
+                if ui.button("Close Subtitulo").clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+            return;
+        }
+
+        let dropped: Vec<PathBuf> = ui.ctx().input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
+        if !dropped.is_empty() {
+            self.add_files(dropped);
+        }
+
+        egui::Panel::top("top").frame(egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(14, 10))).show(ui, |ui| self.top_bar(ui));
+        egui::Panel::bottom("status").frame(egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(14, 6))).show(ui, |ui| self.status_bar(ui));
+        if matches!(self.tab, Tab::Episode | Tab::Speakers | Tab::Stats) {
+            egui::Panel::left("episodes").resizable(true).default_size(250.0).show(ui, |ui| self.episode_list(ui));
+        }
+        egui::CentralPanel::default_margins().show(ui, |ui| match self.tab {
+            Tab::Episode => self.episode_tab(ui),
+            Tab::Speakers => self.speakers_tab(ui),
+            Tab::Memory => self.memory_tab(ui),
+            Tab::Stats => self.stats_tab(ui),
+            Tab::Settings => self.settings_tab(ui),
+        });
+    }
+}
