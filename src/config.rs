@@ -132,6 +132,10 @@ pub struct Settings {
     /// Rest this % of the work time after every chunk (keeps CPU temperature down).
     pub rest_pct: u32,
     pub low_priority: bool,
+    /// Parakeet: beam search (keeps several guesses, fewer dropped words in fast speech).
+    pub beam: bool,
+    /// Parakeet: penalty on "no word here"; higher = fewer skipped words (0 = off).
+    pub blank_penalty: f32,
     pub first_run_done: bool,
     /// Folder with encoder/decoder/joiner/tokens of Parakeet v3.
     pub parakeet_dir: String,
@@ -199,6 +203,8 @@ impl Default for Settings {
             profile: Profile::Eco,
             rest_pct: 40,
             low_priority: true,
+            beam: false,
+            blank_penalty: 0.5,
             first_run_done: false,
             parakeet_dir: String::new(),
             silero_onnx: String::new(),

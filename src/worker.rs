@@ -29,6 +29,10 @@ pub enum Event {
     Speed(crate::config::Engine, f32),
     DataMoveProgress(f32),
     DataMoved(Result<PathBuf, String>),
+    /// Online check of a glossary card (term, result).
+    TermInfo(String, Result<crate::series::TermInfo, String>),
+    TermExamples(String, Result<Vec<crate::series::Example>, String>),
+    Kinds(Result<std::collections::HashMap<String, String>, String>),
 }
 
 #[derive(Clone)]
@@ -514,4 +518,33 @@ fn download_file(ctx: &Ctx, label: &str, url: &str, dest: &Path) -> Result<()> {
     drop(f);
     std::fs::rename(&tmp, dest)?;
     Ok(())
+}
+
+/// Glossary card: online check (Wiktionary, Tatoeba, series lines, frequency, AI summary).
+pub fn lookup_term(ctx: Ctx, settings: Settings, series_id: String, term: String, meaning: String) {
+    std::thread::spawn(move || {
+        let r = crate::lookup::check(&settings, &series_id, &term, &meaning).map_err(|e| e.to_string());
+        ctx.send(Event::TermInfo(term, r));
+    });
+}
+
+pub fn more_examples(ctx: Ctx, settings: Settings, term: String, have: usize) {
+    std::thread::spawn(move || {
+        let r = crate::lookup::more_examples(&settings, &term, have).map_err(|e| e.to_string());
+        ctx.send(Event::TermExamples(term, r));
+    });
+}
+
+pub fn classify_terms(ctx: Ctx, settings: Settings, terms: Vec<(String, String)>) {
+    std::thread::spawn(move || {
+        let mut all = std::collections::HashMap::new();
+        let mut err = None;
+        for chunk in terms.chunks(80) {
+            match crate::lookup::classify(&settings, chunk) {
+                Ok(m) => all.extend(m),
+                Err(e) => err = Some(e.to_string()),
+            }
+        }
+        ctx.send(Event::Kinds(if all.is_empty() { Err(err.unwrap_or_else(|| "nothing returned".into())) } else { Ok(all) }));
+    });
 }

@@ -98,6 +98,10 @@ pub struct App {
     /// Last card deleted in Story memory, for Undo.
     mem_undo: Option<MemUndo>,
     gloss_filter: String,
+    kind_filter: String,
+    term_busy: HashSet<String>,
+    term_open: HashSet<String>,
+    kinds_busy: bool,
     job_p0: Option<f32>,
     proxy_testing: bool,
     new_series: String,
@@ -160,6 +164,10 @@ impl App {
             job_start: None,
             mem_undo: None,
             gloss_filter: String::new(),
+            kind_filter: String::new(),
+            term_busy: HashSet::new(),
+            term_open: HashSet::new(),
+            kinds_busy: false,
             job_p0: None,
             proxy_testing: false,
             new_series: String::new(),
@@ -390,6 +398,65 @@ impl App {
                     self.s.save();
                 }
                 Event::DataMoveProgress(p) => self.moving = Some(p),
+                Event::TermInfo(term, r) => {
+                    let key = term.to_lowercase();
+                    self.term_busy.remove(&key);
+                    match r {
+                        Ok(info) => {
+                            if let Some(series) = &mut self.series {
+                                if let Some(t) = series.memory.glossary.iter_mut().find(|t| t.term.to_lowercase() == key) {
+                                    if t.kind.is_empty() {
+                                        t.kind = info.kind.clone();
+                                    }
+                                    t.info = Some(info);
+                                    self.term_open.insert(key);
+                                }
+                                series.save_memory();
+                            }
+                        }
+                        Err(e) => self.set_status(format!("Online check of \"{term}\" failed: {e}"), ERR),
+                    }
+                }
+                Event::TermExamples(term, r) => {
+                    let key = term.to_lowercase();
+                    self.term_busy.remove(&format!("more:{key}"));
+                    match r {
+                        Ok(ex) => {
+                            if let Some(series) = &mut self.series {
+                                if let Some(i) = series.memory.glossary.iter_mut().find(|t| t.term.to_lowercase() == key).and_then(|t| t.info.as_mut()) {
+                                    for e in ex {
+                                        if !i.examples.iter().any(|x| x.es == e.es) {
+                                            i.examples.push(e);
+                                        }
+                                    }
+                                }
+                                series.save_memory();
+                            }
+                        }
+                        Err(e) => self.set_status(format!("More examples for \"{term}\" failed: {e}"), ERR),
+                    }
+                }
+                Event::Kinds(r) => {
+                    self.kinds_busy = false;
+                    match r {
+                        Ok(map) => {
+                            if let Some(series) = &mut self.series {
+                                let mut n = 0;
+                                for t in series.memory.glossary.iter_mut() {
+                                    if let Some(k) = map.get(&t.term.to_lowercase()) {
+                                        if t.kind.is_empty() && crate::lookup::KINDS.contains(&k.as_str()) {
+                                            t.kind = k.clone();
+                                            n += 1;
+                                        }
+                                    }
+                                }
+                                series.save_memory();
+                                self.set_status(format!("Sorted {n} expressions into types"), OK);
+                            }
+                        }
+                        Err(e) => self.set_status(format!("Sorting failed: {e}"), ERR),
+                    }
+                }
                 Event::DataMoved(r) => {
                     self.moving = None;
                     match r {
@@ -771,7 +838,7 @@ impl App {
                     ui.label(RichText::new("Translation").color(MUTED));
                     ui.vertical(|ui| {
                         ui.with_layout(Layout::top_down(Align::Max), |ui| {
-                            ui.label(RichText::new(rtl::visual_wrapped(&c.translation, 90)).size(16.0));
+                            fa_text(ui, &c.translation, 16.0, Color32::from_rgb(235, 238, 245));
                         });
                         ui.collapsing("Edit translation", |ui| {
                             changed |= ui.add(egui::TextEdit::multiline(&mut c.translation).desired_rows(2).desired_width(f32::INFINITY)).changed();
@@ -781,7 +848,7 @@ impl App {
                     if !c.note.is_empty() {
                         ui.label(RichText::new("Note").color(WARN));
                         ui.with_layout(Layout::top_down(Align::Max), |ui| {
-                            ui.label(RichText::new(rtl::visual_wrapped(&c.note, 100)).color(Color32::from_rgb(230, 220, 180)));
+                            fa_text(ui, &c.note, 14.0, Color32::from_rgb(230, 220, 180));
                         });
                         ui.end_row();
                     }
@@ -930,6 +997,7 @@ impl App {
         };
         let m: &mut Memory = &mut series.memory;
         let mut changed = false;
+        let mut gl_actions: Vec<GlAction> = Vec::new();
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.heading("Story memory");
             ui.label(RichText::new("Sent with every translation request. It grows automatically after each episode, and you can edit anything.").color(MUTED));
@@ -1010,21 +1078,86 @@ impl App {
             if add {
                 m.glossary.insert(0, Term::default());
                 self.gloss_filter.clear();
+                self.kind_filter.clear();
                 changed = true;
             }
-            ui.add(egui::TextEdit::singleline(&mut self.gloss_filter).hint_text("Search expressions or meanings").desired_width(320.0));
-            ui.add_space(6.0);
+            // filter row: search + type chips
+            ui.horizontal_wrapped(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.gloss_filter).hint_text("Search expressions or meanings").desired_width(260.0));
+                ui.add_space(6.0);
+                let all = self.kind_filter.is_empty();
+                if chip(ui, &format!("All {}", m.glossary.len()), Color32::from_rgb(200, 205, 215), all).clicked() {
+                    self.kind_filter.clear();
+                }
+                for k in crate::lookup::KINDS {
+                    let n = m.glossary.iter().filter(|t| t.kind == k).count();
+                    if n > 0 && chip(ui, &format!("{} {n}", kind_label(k)), kind_color(k), self.kind_filter == k).clicked() {
+                        self.kind_filter = if self.kind_filter == k { String::new() } else { k.to_string() };
+                    }
+                }
+                let unsorted = m.glossary.iter().filter(|t| t.kind.is_empty() && !t.term.is_empty()).count();
+                if unsorted > 0 {
+                    ui.add_space(6.0);
+                    let label = if self.kinds_busy { "Sorting…".to_string() } else { format!("Sort {unsorted} into types") };
+                    if ui.add_enabled(!self.kinds_busy, egui::Button::new(label).corner_radius(12.0)).on_hover_text("Asks the AI to tag each card as slang, idiom, proverb, filler, pronunciation, interjection or word").clicked() {
+                        gl_actions.push(GlAction::Classify(m.glossary.iter().filter(|t| t.kind.is_empty() && !t.term.is_empty()).map(|t| (t.term.clone(), t.meaning.clone())).collect()));
+                    }
+                }
+            });
+            ui.add_space(8.0);
             let f = self.gloss_filter.to_lowercase();
             let shown: Vec<usize> = (0..m.glossary.len())
-                .filter(|&k| f.is_empty() || m.glossary[k].term.to_lowercase().contains(&f) || m.glossary[k].meaning.to_lowercase().contains(&f) || m.glossary[k].term.is_empty())
+                .filter(|&k| {
+                    let t = &m.glossary[k];
+                    t.term.is_empty() || ((f.is_empty() || t.term.to_lowercase().contains(&f) || t.meaning.to_lowercase().contains(&f)) && (self.kind_filter.is_empty() || t.kind == self.kind_filter))
+                })
                 .collect();
             let mut del = None;
-            card_grid(ui, shown.len(), 260.0, |ui, j| {
+            let busy_set = &self.term_busy;
+            let open_set = &mut self.term_open;
+            card_grid(ui, shown.len(), 300.0, |ui, j| {
                 let k = shown[j];
                 let t = &mut m.glossary[k];
-                let col = PALETTE[(name_hash(&t.term) + 3) % PALETTE.len()];
+                let col = kind_color(&t.kind);
                 mem_card(ui, col, |ui| {
-                    changed |= ui.add(egui::TextEdit::singleline(&mut t.term).frame(egui::Frame::NONE).hint_text("expression").font(egui::FontId::proportional(18.0)).text_color(col).desired_width(f32::INFINITY)).changed();
+                    ui.horizontal(|ui| {
+                        changed |= ui.add(egui::TextEdit::singleline(&mut t.term).frame(egui::Frame::NONE).hint_text("expression").font(egui::FontId::proportional(19.0)).text_color(col).desired_width(ui.available_width() - 96.0)).changed();
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            egui::ComboBox::from_id_salt(("kind", k))
+                                .selected_text(RichText::new(if t.kind.is_empty() { "type" } else { kind_label(&t.kind) }).size(11.0).color(col))
+                                .width(86.0)
+                                .show_ui(ui, |ui| {
+                                    for kk in crate::lookup::KINDS {
+                                        changed |= ui.selectable_value(&mut t.kind, kk.to_string(), RichText::new(kind_label(kk)).color(kind_color(kk))).changed();
+                                    }
+                                });
+                        });
+                    });
+                    if let Some(i) = &t.info {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                            if !i.level.is_empty() {
+                                tag(ui, &format!("Level {}", i.level), Color32::from_rgb(129, 140, 248)).on_hover_text("Estimated level (AI, using frequency and dictionary data)");
+                            }
+                            let (sp, sc) = match i.spain.as_str() {
+                                "common" => ("Spain: common", Color32::from_rgb(52, 211, 153)),
+                                "understood" => ("Spain: understood", Color32::from_rgb(251, 191, 36)),
+                                "rare" => ("Spain: rare", Color32::from_rgb(251, 146, 60)),
+                                "not_used" => ("Spain: not used", Color32::from_rgb(251, 113, 133)),
+                                _ => ("", MUTED),
+                            };
+                            if !sp.is_empty() {
+                                tag(ui, sp, sc);
+                            }
+                            if !i.register.is_empty() {
+                                tag(ui, &i.register, Color32::from_rgb(148, 163, 184));
+                            }
+                            if i.freq_rank > 0 {
+                                tag(ui, crate::lookup::freq_band(i.freq_rank), Color32::from_rgb(56, 189, 248)).on_hover_text(format!("Rank {} in Spanish film and TV subtitles (OpenSubtitles)", i.freq_rank));
+                            }
+                        });
+                        ui.add_space(4.0);
+                    }
                     // Persian shows as a label (egui lays out RTL correctly there); click to edit.
                     let eid = egui::Id::unique(("gloss-edit", k));
                     let editing = ui.ctx().data(|d| d.get_temp::<bool>(eid).unwrap_or(false)) || t.meaning.is_empty();
@@ -1036,17 +1169,92 @@ impl App {
                                 ui.ctx().data_mut(|d| d.insert_temp(eid, false));
                             }
                         } else {
-                            let r = ui
-                                .add(egui::Label::new(RichText::new(rtl::visual_wrapped(&t.meaning, 34)).size(15.0).color(Color32::from_rgb(232, 235, 242))).wrap().sense(Sense::click()))
-                                .on_hover_text("Click to edit");
+                            let r = fa_text(ui, &t.meaning, 15.0, Color32::from_rgb(232, 235, 242));
+                            let r = ui.interact(r.rect, eid.with("click"), Sense::click()).on_hover_text("Click to edit");
                             if r.clicked() {
                                 ui.ctx().data_mut(|d| d.insert_temp(eid, true));
                             }
                         }
                     });
-                    if !t.example.is_empty() || ui.ui_contains_pointer() {
-                        changed |= ui.add(egui::TextEdit::multiline(&mut t.example).frame(egui::Frame::NONE).hint_text("Example line").desired_rows(1).desired_width(f32::INFINITY).font(egui::FontId::proportional(13.0)).text_color(MUTED)).changed();
+                    if !t.example.is_empty() {
+                        ui.add(egui::Label::new(RichText::new(&t.example).italics().size(13.0).color(MUTED)).wrap());
                     }
+                    if let Some(i) = &t.info {
+                        ui.add_space(4.0);
+                        if !i.standard.is_empty() {
+                            ui.label(RichText::new(format!("Standard form: {}", i.standard)).size(12.5).color(Color32::from_rgb(186, 230, 253)));
+                        }
+                        if !i.spain_equiv.is_empty() {
+                            ui.add(egui::Label::new(RichText::new(format!("In Spain: {}", i.spain_equiv)).size(12.5).color(Color32::from_rgb(253, 224, 71))).wrap());
+                        }
+                        if !i.countries.is_empty() {
+                            ui.add(egui::Label::new(RichText::new(format!("Also used in: {}", i.countries.join(", "))).size(12.5).color(Color32::from_rgb(203, 213, 225))).wrap());
+                        }
+                        if !i.wiktionary_regions.is_empty() {
+                            ui.add(egui::Label::new(RichText::new(format!("Wiktionary labels: {}", i.wiktionary_regions.join(", "))).size(11.5).color(MUTED)).wrap())
+                                .on_hover_text(i.wiktionary.join("\n"));
+                        }
+                        if i.seen > 0 {
+                            ui.label(RichText::new(format!("Heard {} times in this series", i.seen)).size(11.5).color(MUTED));
+                        }
+                        ui.with_layout(Layout::top_down(Align::Max), |ui| {
+                            for line in [&i.spain_note, &i.dele_tip] {
+                                if !line.is_empty() {
+                                    fa_text(ui, line, 13.0, Color32::from_rgb(214, 220, 232));
+                                }
+                            }
+                        });
+                        let key = t.term.to_lowercase();
+                        let open = open_set.contains(&key) || i.examples.is_empty();
+                        let lbl = if open { format!("Hide examples ({})", i.examples.len()) } else { format!("Examples ({})", i.examples.len()) };
+                        if !i.examples.is_empty() && ui.add(egui::Button::new(RichText::new(lbl).size(12.5).color(col)).frame(false)).clicked() {
+                            if open { open_set.remove(&key); } else { open_set.insert(key.clone()); }
+                        }
+                        if open {
+                            for e in &i.examples {
+                                egui::Frame::new().fill(col.gamma_multiply(0.08)).corner_radius(8.0).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.add(egui::Label::new(RichText::new(&e.es).size(13.5).color(Color32::WHITE)).wrap());
+                                    if !e.fa.is_empty() {
+                                        ui.with_layout(Layout::top_down(Align::Max), |ui| {
+                                            fa_text(ui, &e.fa, 13.0, Color32::from_rgb(203, 213, 225));
+                                        });
+                                    }
+                                    ui.label(RichText::new(&e.source).size(10.5).color(MUTED));
+                                });
+                                ui.add_space(3.0);
+                            }
+                            let busy = busy_set.contains(&format!("more:{key}"));
+                            if ui.add_enabled(!busy, egui::Button::new(if busy { "Finding examples…" } else if i.examples.is_empty() { "Find examples" } else { "More examples" }).corner_radius(10.0)).clicked() {
+                                gl_actions.push(GlAction::More(t.term.clone(), i.examples.len()));
+                            }
+                        }
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let key = t.term.to_lowercase();
+                        let busy = busy_set.contains(&key);
+                        if busy {
+                            ui.spinner();
+                            ui.label(RichText::new("Checking…").size(12.0).color(MUTED));
+                        } else if !t.term.trim().is_empty() {
+                            let l = if t.info.is_some() { "Check again" } else { "Check online" };
+                            if ui.add(egui::Button::new(RichText::new(l).size(12.0).strong().color(Color32::from_rgb(20, 16, 34))).fill(col).corner_radius(10.0))
+                                .on_hover_text("Where it is used (Spain, Latin America), register, level, frequency and examples. Uses your proxy.")
+                                .clicked()
+                            {
+                                gl_actions.push(GlAction::Check(t.term.clone(), t.meaning.clone()));
+                            }
+                        }
+                        let w = crate::lookup::enc(t.term.trim());
+                        if !w.is_empty() {
+                            ui.hyperlink_to(RichText::new("RAE").size(11.5), format!("https://dle.rae.es/{w}"));
+                            ui.hyperlink_to(RichText::new("Americanismos").size(11.5), format!("https://www.asale.org/damer/{w}"));
+                            ui.hyperlink_to(RichText::new("Wiktionary").size(11.5), format!("https://en.wiktionary.org/wiki/{w}#Spanish"));
+                            ui.hyperlink_to(RichText::new("WordReference").size(11.5), format!("https://www.wordreference.com/es/en/translation.asp?spen={w}"));
+                        }
+                    });
                     if delete_link(ui) {
                         del = Some(k);
                     }
@@ -1068,6 +1276,23 @@ impl App {
         });
         if changed {
             series.save_memory();
+        }
+        let sid = series.id.clone();
+        for a in gl_actions {
+            match a {
+                GlAction::Check(term, meaning) => {
+                    self.term_busy.insert(term.to_lowercase());
+                    worker::lookup_term(self.wctx(), self.s.clone(), sid.clone(), term, meaning);
+                }
+                GlAction::More(term, have) => {
+                    self.term_busy.insert(format!("more:{}", term.to_lowercase()));
+                    worker::more_examples(self.wctx(), self.s.clone(), term, have);
+                }
+                GlAction::Classify(list) => {
+                    self.kinds_busy = true;
+                    worker::classify_terms(self.wctx(), self.s.clone(), list);
+                }
+            }
         }
     }
 
@@ -1196,6 +1421,11 @@ impl App {
                     custom |= ui.add(egui::Slider::new(&mut self.s.threads, 1..=self.hw.logical_cores.max(2) as i32)).changed();
                     ui.label("Rest after each piece");
                     custom |= ui.add(egui::Slider::new(&mut self.s.rest_pct, 0..=100).suffix("%")).on_hover_text("40% = rest 4 s after every 10 s of work").changed();
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Skip guard");
+                    ui.add(egui::Slider::new(&mut self.s.blank_penalty, 0.0..=2.0).step_by(0.1))
+                        .on_hover_text("Higher = Parakeet skips fewer words. Too high adds wrong extra words. 0 = off.");
                 });
                 ui.horizontal(|ui| {
                     if ui.checkbox(&mut self.s.low_priority, "Low priority (Windows stays smooth)").changed() {
@@ -1725,6 +1955,84 @@ fn speaker_color(s: &str) -> Color32 {
     ];
     let h = s.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
     palette[(h as usize) % palette.len()]
+}
+
+/// Persian text laid out word by word from the right. Each word is shaped on its own, so the
+/// word order never depends on egui's bidi handling (which moved the last words on Windows).
+/// Trailing punctuation becomes its own token so it lands on the left of its word.
+fn fa_text(ui: &mut egui::Ui, text: &str, size: f32, col: Color32) -> egui::Response {
+    const P: &str = ".،؛!؟?:,)»";
+    let text = rtl::clean(text);
+    let mut toks: Vec<(String, bool)> = Vec::new();
+    for w in text.split_whitespace() {
+        let core = w.trim_end_matches(|c: char| P.contains(c));
+        let tail = &w[core.len()..];
+        if !core.is_empty() {
+            toks.push((core.to_string(), false));
+        }
+        if !tail.is_empty() {
+            toks.push((tail.to_string(), true));
+        }
+    }
+    let w = ui.available_width();
+    ui.allocate_ui_with_layout(egui::vec2(w, 0.0), Layout::right_to_left(Align::Min).with_main_wrap(true), |ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(size * 0.27, 2.0);
+        for (t, punct) in &toks {
+            if *punct {
+                ui.add_space(-size * 0.25); // keep punctuation against its word
+            }
+            ui.add(egui::Label::new(RichText::new(t).size(size).color(col)).extend());
+        }
+    })
+    .response
+}
+
+enum GlAction {
+    Check(String, String),
+    More(String, usize),
+    Classify(Vec<(String, String)>),
+}
+
+fn kind_color(k: &str) -> Color32 {
+    match k {
+        "slang" => Color32::from_rgb(244, 114, 182),
+        "idiom" => Color32::from_rgb(167, 139, 250),
+        "proverb" => Color32::from_rgb(251, 191, 36),
+        "filler" => Color32::from_rgb(45, 212, 191),
+        "pronunciation" => Color32::from_rgb(56, 189, 248),
+        "interjection" => Color32::from_rgb(251, 113, 133),
+        "word" => Color32::from_rgb(163, 230, 53),
+        _ => Color32::from_rgb(160, 168, 184),
+    }
+}
+
+fn kind_label(k: &str) -> &'static str {
+    match k {
+        "slang" => "Slang",
+        "idiom" => "Idiom",
+        "proverb" => "Proverb",
+        "filler" => "Filler",
+        "pronunciation" => "Pronunciation",
+        "interjection" => "Interjection",
+        "word" => "Frequent word",
+        _ => "Unsorted",
+    }
+}
+
+/// Small pill used for filters; filled when selected.
+fn chip(ui: &mut egui::Ui, text: &str, col: Color32, on: bool) -> egui::Response {
+    let (fill, fg) = if on { (col, Color32::from_rgb(20, 16, 34)) } else { (col.gamma_multiply(0.14), col) };
+    ui.add(egui::Button::new(RichText::new(text).size(12.0).strong().color(fg)).fill(fill).corner_radius(12.0))
+}
+
+/// Read-only tag on a card.
+fn tag(ui: &mut egui::Ui, text: &str, col: Color32) -> egui::Response {
+    egui::Frame::new()
+        .fill(col.gamma_multiply(0.16))
+        .corner_radius(8.0)
+        .inner_margin(egui::Margin::symmetric(7, 2))
+        .show(ui, |ui| ui.add(egui::Label::new(RichText::new(text).size(11.0).strong().color(col)).extend()))
+        .response
 }
 
 enum MemUndo {

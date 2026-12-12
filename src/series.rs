@@ -20,6 +20,39 @@ pub struct Term {
     pub term: String,
     pub meaning: String,
     pub example: String,
+    /// slang | idiom | proverb | filler | pronunciation | interjection | word
+    pub kind: String,
+    /// Result of the online check (None until checked).
+    pub info: Option<TermInfo>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Example {
+    pub es: String,
+    pub fa: String,
+    pub source: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TermInfo {
+    pub kind: String,
+    pub standard: String,
+    /// common | understood | rare | not_used
+    pub spain: String,
+    pub spain_note: String,
+    pub spain_equiv: String,
+    pub countries: Vec<String>,
+    pub register: String,
+    pub level: String,
+    pub dele_tip: String,
+    pub wiktionary: Vec<String>,
+    pub wiktionary_regions: Vec<String>,
+    pub freq_rank: u32,
+    pub seen: usize,
+    pub examples: Vec<Example>,
+    pub checked: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

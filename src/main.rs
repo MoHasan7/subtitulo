@@ -7,6 +7,7 @@ mod diar;
 mod hw;
 mod llm;
 mod local;
+mod lookup;
 mod media;
 mod net;
 mod rtl;
@@ -62,7 +63,7 @@ fn setup_look(ctx: &egui::Context) {
 fn cli(args: &[String]) {
     use std::sync::atomic::AtomicBool;
     let media_path = std::path::PathBuf::from(&args[2]);
-    let mut s = config::Settings::default();
+    let mut s = config::Settings::default(); s.beam = false; s.blank_penalty = std::env::var("SUBTITULO_BP").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
     s.engine = if args.get(3).map(|a| a == "whisper").unwrap_or(false) { config::Engine::Whisper } else { config::Engine::Parakeet };
     s.threads = args.get(4).and_then(|a| a.parse().ok()).unwrap_or(2);
     s.rest_pct = args.get(5).and_then(|a| a.parse().ok()).unwrap_or(0);
@@ -95,6 +96,15 @@ fn cli(args: &[String]) {
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() > 2 && args[1] == "--wiktionary" {
+        for (l, g) in lookup::wiktionary(&args[2]) {
+            println!("[{}] {}", l.join(", "), g);
+        }
+        for e in lookup::tatoeba(&args[2], 0) {
+            println!("TATOEBA {} ({})", e.es, e.source);
+        }
+        return Ok(());
+    }
     if args.len() > 2 && args[1] == "--cli" {
         cli(&args);
         return Ok(());

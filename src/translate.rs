@@ -19,7 +19,7 @@ Rules:\n\
 - 'n': {notes}\n\
 - 's': the character you believe says the line (from context and the speaker label), or \"\" if unsure.\n\
 Answer ONLY with JSON: {{\"lines\":[{{\"id\":0,\"t\":\"translation\",\"n\":\"\",\"s\":\"\"}}],\
-\"terms\":[{{\"term\":\"Chilean expression\",\"meaning\":\"short meaning in {lang}\"}}]}}",
+\"terms\":[{{\"term\":\"Chilean expression\",\"meaning\":\"short meaning in {lang}\",\"kind\":\"slang|idiom|proverb|filler|pronunciation|interjection|word\"}}]}}",
         lang = s.target_lang,
         notes = if s.explain_idioms {
             format!("a very short note in {} explaining any slang, idiom, wordplay or cultural reference in that line (include the original Spanish expression); empty if none", s.target_lang)
@@ -80,7 +80,7 @@ pub fn translate_chunk(pool: &mut Pool, s: &Settings, memory_text: &str, ep: &mu
                     for t in terms {
                         let term = t["term"].as_str().unwrap_or("").trim().to_string();
                         if !term.is_empty() {
-                            new_terms.push(Term { term, meaning: t["meaning"].as_str().unwrap_or("").to_string(), example: String::new() });
+                            new_terms.push(Term { term, meaning: t["meaning"].as_str().unwrap_or("").to_string(), kind: t["kind"].as_str().unwrap_or("").to_string(), ..Default::default() });
                         }
                     }
                 }
@@ -101,6 +101,9 @@ pub fn merge_terms(mem: &mut Memory, terms: Vec<Term>) {
         if let Some(e) = mem.glossary.iter_mut().find(|x| x.term.to_lowercase() == key) {
             if e.meaning.is_empty() {
                 e.meaning = t.meaning;
+            }
+            if e.kind.is_empty() {
+                e.kind = t.kind;
             }
         } else {
             mem.glossary.push(t);
@@ -123,7 +126,7 @@ are characters). Return ONLY JSON:\n\
 {{\"episode_summary\":\"5-8 sentences in English\",\"synopsis\":\"updated story so far, max 250 words, English\",\
 \"characters\":[{{\"name\":\"\",\"description\":\"who they are, relationships (English, short)\",\"speech_style\":\"how they talk: slang, tics, register\"}}],\
 \"speaker_names\":{{\"S1\":\"character name or empty\"}},\
-\"glossary\":[{{\"term\":\"Chilean expression used\",\"meaning\":\"meaning in {}\",\"example\":\"line from episode\"}}]}}\n\
+\"glossary\":[{{\"term\":\"Chilean expression used\",\"meaning\":\"meaning in {}\",\"example\":\"line from episode\",\"kind\":\"slang|idiom|proverb|filler|pronunciation|interjection|word\"}}]}}\n\
 Include every important character (old and new). Glossary: only expressions from this episode worth remembering.",
         s.target_lang
     );
@@ -174,6 +177,8 @@ Include every important character (old and new). Glossary: only expressions from
                     term,
                     meaning: t["meaning"].as_str().unwrap_or("").to_string(),
                     example: t["example"].as_str().unwrap_or("").to_string(),
+                    kind: t["kind"].as_str().unwrap_or("").to_string(),
+                    info: None,
                 })
             })
             .collect();

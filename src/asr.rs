@@ -105,14 +105,14 @@ mod parakeet {
         CString::new(s).unwrap_or_default()
     }
 
-    fn create(files: &[PathBuf; 4], threads: i32) -> Result<Recognizer> {
+    fn create(files: &[PathBuf; 4], threads: i32, beam: bool, blank_penalty: f32) -> Result<Recognizer> {
         let enc = cs(&files[0].to_string_lossy());
         let dec = cs(&files[1].to_string_lossy());
         let join = cs(&files[2].to_string_lossy());
         let tokens = cs(&files[3].to_string_lossy());
         let provider = cs("cpu");
         let model_type = cs("nemo_transducer");
-        let method = cs("greedy_search");
+        let method = cs(if beam { "modified_beam_search" } else { "greedy_search" });
         unsafe {
             let mut cfg: sys::SherpaOnnxOfflineRecognizerConfig = std::mem::zeroed();
             cfg.model_config.transducer.encoder = enc.as_ptr();
@@ -125,6 +125,8 @@ mod parakeet {
             cfg.feat_config.sample_rate = SR as i32;
             cfg.feat_config.feature_dim = 80;
             cfg.decoding_method = method.as_ptr();
+            cfg.max_active_paths = 4;
+            cfg.blank_penalty = blank_penalty.max(0.0);
             let r = sys::SherpaOnnxCreateOfflineRecognizer(&cfg);
             if r.is_null() {
                 return Err(anyhow!("Could not load the Parakeet model (files damaged?)"));
@@ -211,7 +213,7 @@ mod parakeet {
         if !Path::new(&s.silero_onnx).exists() {
             return Err(anyhow!("Silero VAD model missing. Download it in Settings."));
         }
-        let rec = create(&files, s.threads)?;
+        let rec = create(&files, s.threads, s.beam, s.blank_penalty).or_else(|_| create(&files, s.threads, false, s.blank_penalty))?;
         let mut vad = SileroVad::new(
             SileroVadConfig {
                 model: s.silero_onnx.clone(),
