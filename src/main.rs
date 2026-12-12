@@ -31,6 +31,8 @@ fn setup_look(ctx: &egui::Context) {
     }
     ctx.set_fonts(fonts);
 
+    // Always dark: on Windows in light mode egui would otherwise switch to its light theme.
+    ctx.set_theme(egui::ThemePreference::Dark);
     let mut v = egui::Visuals::dark();
     v.panel_fill = egui::Color32::from_rgb(17, 20, 26);
     v.window_fill = egui::Color32::from_rgb(22, 26, 33);

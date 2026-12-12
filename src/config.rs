@@ -50,6 +50,13 @@ pub struct Provider {
     /// Model names the server listed last time ("Get models"). Kept between runs.
     #[serde(default)]
     pub models_cache: Vec<String>,
+    /// Gemini thinking level: low (fast, Google's advice for high-throughput work), medium, high, default.
+    #[serde(default = "default_thinking")]
+    pub thinking: String,
+}
+
+fn default_thinking() -> String {
+    "low".into()
 }
 
 impl Provider {
@@ -63,6 +70,7 @@ impl Provider {
             enabled: true,
             json_mode: false,
             models_cache: vec![],
+            thinking: default_thinking(),
         }
     }
     pub fn key_list(&self) -> Vec<String> {

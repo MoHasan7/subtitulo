@@ -173,10 +173,63 @@ pub fn process(ctx: Ctx, settings: Settings, series_id: String, mut ep: Episode)
     });
 }
 
+/// Speakers only: run diarization on an episode that is already transcribed,
+/// reusing its saved audio. The text is left as it is.
+pub fn detect_speakers(ctx: Ctx, settings: Settings, series_id: String, mut ep: Episode) {
+    std::thread::spawn(move || {
+        let r = (|| -> Result<String> {
+            let series = Series::open(&series_id).ok_or_else(|| anyhow!("series not found"))?;
+            if ep.cues.is_empty() {
+                return Err(anyhow!("Transcribe the episode first."));
+            }
+            let ff = media::find_ffmpeg(&settings.ffmpeg_path)
+                .ok_or_else(|| anyhow!("ffmpeg.exe not found. Put it next to Subtitulo.exe or set its path in Settings."))?;
+            let src = if !ep.audio.is_empty() && Path::new(&ep.audio).exists() { PathBuf::from(&ep.audio) } else { PathBuf::from(&ep.source) };
+            if !src.exists() {
+                return Err(anyhow!("Can't find the audio or the video file of this episode ({}).", src.display()));
+            }
+            ctx.progress(0.02, "Decoding audio…");
+            let samples = media::decode_pcm(&ff, &src)?;
+            ctx.progress(0.05, "Detecting speakers…");
+            let c2 = ctx.clone();
+            let turns = diar::diarize(&settings, &samples, move |p| c2.progress(0.05 + p as f32 / 100.0 * 0.94, format!("Detecting speakers… {p}%")))?;
+            drop(samples);
+            if turns.is_empty() {
+                return Err(anyhow!("No speakers found in this audio."));
+            }
+            diar::assign(&mut ep.cues, &turns);
+            series.save_episode(&ep);
+            ctx.send(Event::Episode(ep.clone()));
+            let n = ep.cues.iter().map(|c| c.speaker.clone()).collect::<std::collections::HashSet<_>>().len();
+            Ok(format!("Found {n} voices. Name them in the Speakers tab."))
+        })();
+        finish(&ctx, r);
+    });
+}
+
 /// Translate the rest of the episode, then fold it into the story memory.
 /// Online keys first; when none is left, the offline Hy-MT3 model takes over.
 pub fn translate(ctx: Ctx, settings: Settings, series_id: String, mut ep: Episode, update_memory_after: bool) {
     std::thread::spawn(move || {
+        // Measure the real round trip to the AI server every 15 s while translating.
+        let stop_ping = Arc::new(AtomicBool::new(false));
+        {
+            let stop = stop_ping.clone();
+            let repaint = ctx.repaint.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                while !stop.load(Ordering::Relaxed) {
+                    llm::ping_now();
+                    repaint.request_repaint();
+                    for _ in 0..30 {
+                        if stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                    }
+                }
+            });
+        }
         let r = (|| -> Result<String> {
             let mut series = Series::open(&series_id).ok_or_else(|| anyhow!("series not found"))?;
             let mut pool = llm::Pool::new(&settings.providers, settings.rotation);
@@ -209,7 +262,10 @@ pub fn translate(ctx: Ctx, settings: Settings, series_id: String, mut ep: Episod
                 } else {
                     let to = (i + chunk).min(total);
                     ctx.progress(i as f32 / total as f32, format!("Translating {}–{} of {total} via {}", i + 1, to, pool.current_label()));
-                    match translate::translate_chunk(&mut pool, &settings, &mem_text, &mut ep, i, to, &mut terms) {
+                    llm::set_chunk(Some((i, to, total)));
+                    let res = translate::translate_chunk(&mut pool, &settings, &mem_text, &mut ep, i, to, &mut terms);
+                    llm::set_chunk(None);
+                    match res {
                         Ok(()) => i = to,
                         Err(e) if local_ok && pool.all_exhausted() => {
                             ctx.progress(i as f32 / total as f32, format!("All online keys used up ({e}). Switching to offline translation…"));
@@ -244,6 +300,8 @@ pub fn translate(ctx: Ctx, settings: Settings, series_id: String, mut ep: Episod
             })
         })();
         local::stop();
+        stop_ping.store(true, Ordering::Relaxed);
+        llm::set_chunk(None);
         finish(&ctx, r);
     });
 }

@@ -19,6 +19,7 @@ const MUTED: Color32 = Color32::from_rgb(140, 150, 165);
 const OK: Color32 = Color32::from_rgb(74, 222, 128);
 const WARN: Color32 = Color32::from_rgb(251, 191, 36);
 const ERR: Color32 = Color32::from_rgb(248, 113, 113);
+const TEAL: Color32 = Color32::from_rgb(45, 212, 191);
 
 struct ModelDef {
     label: &'static str,
@@ -92,6 +93,12 @@ pub struct App {
     fetch_err: HashMap<usize, String>,
     model_filter: HashMap<usize, String>,
     proxy_test: Option<Result<String, String>>,
+    /// Current job: when it started and the progress it started from (for elapsed / time left).
+    job_start: Option<std::time::Instant>,
+    /// Last card deleted in Story memory, for Undo.
+    mem_undo: Option<MemUndo>,
+    gloss_filter: String,
+    job_p0: Option<f32>,
     proxy_testing: bool,
     new_series: String,
     filter: String,
@@ -150,6 +157,10 @@ impl App {
             fetch_err: HashMap::new(),
             model_filter: HashMap::new(),
             proxy_test: None,
+            job_start: None,
+            mem_undo: None,
+            gloss_filter: String::new(),
+            job_p0: None,
             proxy_testing: false,
             new_series: String::new(),
             filter: String::new(),
@@ -232,6 +243,8 @@ impl App {
         self.pause.store(false, Ordering::Relaxed);
         self.busy = true;
         self.progress = 0.0;
+        self.job_start = Some(std::time::Instant::now());
+        self.job_p0 = None;
         self.set_status(msg, ACCENT);
         Some((self.wctx(), id))
     }
@@ -247,6 +260,13 @@ impl App {
         let ep = self.episodes[i].clone();
         if let Some((c, id)) = self.start_job("Translating…") {
             worker::translate(c, self.s.clone(), id, ep, true);
+        }
+    }
+
+    fn start_speakers(&mut self, i: usize) {
+        let ep = self.episodes[i].clone();
+        if let Some((c, id)) = self.start_job("Detecting speakers…") {
+            worker::detect_speakers(c, self.s.clone(), id, ep);
         }
     }
 
@@ -270,6 +290,9 @@ impl App {
             match ev {
                 Event::Progress(p, m) => {
                     self.progress = p;
+                    if self.job_p0.is_none() {
+                        self.job_p0 = Some(p);
+                    }
                     self.set_status(m, ACCENT);
                 }
                 Event::Episode(e) => {
@@ -399,7 +422,11 @@ impl App {
             if let Some(id) = pick {
                 self.open_series(&id);
             }
-            ui.add(egui::TextEdit::singleline(&mut self.new_series).hint_text("New series name").desired_width(150.0));
+            let r = ui.add(egui::TextEdit::singleline(&mut self.new_series).hint_text("New series name").desired_width(150.0));
+            clip_menu(&r, &mut self.new_series);
+            if ui.small_button("Paste").clicked() {
+                if let Some(t) = clip_get() { self.new_series = t.lines().next().unwrap_or("").trim().to_string(); }
+            }
             if ui.add_enabled(!self.new_series.trim().is_empty(), egui::Button::new("+ Create")).clicked() {
                 let s = Series::create(self.new_series.trim());
                 let id = s.id.clone();
@@ -425,10 +452,36 @@ impl App {
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        let ai = crate::llm::status();
+        if self.busy {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+        }
+        let route = if self.s.proxy_enabled { format!("proxy {}:{}", self.s.proxy_host, self.s.proxy_port) } else { "direct".to_string() };
+        egui::Sides::new().shrink_left().show(
+            ui,
+            |ui| {
             if self.busy {
+                // inside a translation request, count the lines already streamed in
+                let mut p = self.progress;
+                if let Some((f, t, tot)) = ai.chunk {
+                    if tot > 0 {
+                        p = p.max((f + ai.recv_lines.min(t - f)) as f32 / tot as f32);
+                    }
+                }
                 ui.add(egui::Spinner::new());
-                ui.add(egui::ProgressBar::new(self.progress).desired_width(220.0).show_percentage());
+                ui.add(egui::ProgressBar::new(p).desired_width(200.0).fill(Color32::from_rgb(14, 116, 144)).text(RichText::new(format!("{:.0}%", p * 100.0)).color(Color32::WHITE).strong()));
+                if let Some(t0) = self.job_start {
+                    let el = t0.elapsed().as_secs_f32();
+                    let p0 = self.job_p0.unwrap_or(0.0).min(p);
+                    let mut txt = format!("{} elapsed", fmt_dur(el));
+                    if p - p0 > 0.01 && el > 5.0 {
+                        let left = el * (1.0 - p) / (p - p0);
+                        txt.push_str(&format!("  ·  ~{} left", fmt_dur(left)));
+                    } else {
+                        txt.push_str("  ·  estimating…");
+                    }
+                    ui.label(RichText::new(txt).monospace().color(Color32::from_rgb(210, 215, 225)));
+                }
                 let paused = self.pause.load(Ordering::Relaxed);
                 if ui.button(if paused { "Resume" } else { "Pause" }).on_hover_text("Pause frees the CPU completely; nothing is lost").clicked() {
                     self.pause.store(!paused, Ordering::Relaxed);
@@ -446,12 +499,75 @@ impl App {
                 ui.label(RichText::new(format!("{l}")).color(MUTED));
                 ui.add(egui::ProgressBar::new(*p).desired_width(120.0).show_percentage());
             }
-            ui.label(RichText::new(&self.status).color(self.status_color));
             if !self.queue.is_empty() {
-                ui.label(RichText::new(format!("· {} queued", self.queue.len())).color(MUTED));
+                ui.label(RichText::new(format!("{} queued", self.queue.len())).color(MUTED));
             }
-        });
+            ui.add(egui::Label::new(RichText::new(&self.status).color(self.status_color)).truncate());
+            },
+            |ui| {
+                if ai.requests > 0 {
+                    ai_panel(ui, &ai, &route);
+                }
+            },
+        );
     }
+}
+
+/// Bottom-right of the status bar: live state of the AI connection.
+fn ai_panel(ui: &mut egui::Ui, ai: &crate::llm::AiStatus, route: &str) {
+    {
+        use crate::llm::AiState;
+        let secs = ai.since.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+        let (state, color) = match ai.state {
+            AiState::Idle => ("idle".to_string(), MUTED),
+            AiState::Waiting => (format!("waiting for server {secs}s"), if secs > 60 { ERR } else if secs > 15 { WARN } else { ACCENT }),
+            AiState::Thinking => (format!("model thinking {secs}s"), if secs > 90 { WARN } else { ACCENT }),
+            AiState::Receiving => {
+                let n = ai.chunk.map(|(f, t, _)| t - f).unwrap_or(0);
+                (if n > 0 { format!("receiving {}/{} lines", ai.recv_lines.min(n), n) } else { format!("receiving {} chars", ai.recv_chars) }, OK)
+            }
+            AiState::Done => (format!("ready, last reply {:.1}s", ai.last_total_ms.unwrap_or(0) as f32 / 1000.0), OK),
+            AiState::RateLimited => ("rate-limited, waiting".to_string(), WARN),
+            AiState::Error => ("error".to_string(), ERR),
+        };
+        let fmt_k = |n: u64| if n >= 10_000 { format!("{:.0}k", n as f32 / 1000.0) } else if n >= 1000 { format!("{:.1}k", n as f32 / 1000.0) } else { n.to_string() };
+        let details = format!(
+            "{} / {}\nRoute: {}\nState: {state}\nLast request: first text after {}, total {}\nPing (real request to the API through the same route): {}\nTokens this session: {} in ({} cached), {} out, {} thinking\nSpeed: {:.0} tokens/s\nRequests: {}, errors: {}{}",
+            ai.provider,
+            ai.model,
+            route,
+            ai.last_first_ms.map(|m| format!("{:.1}s", m as f32 / 1000.0)).unwrap_or("-".into()),
+            ai.last_total_ms.map(|m| format!("{:.1}s", m as f32 / 1000.0)).unwrap_or("-".into()),
+            if ai.ping_ok { ai.ping_ms.map(|m| format!("{m} ms")).unwrap_or("-".into()) } else if ai.ping_err.is_empty() { "-".into() } else { format!("failed: {}", ai.ping_err) },
+            fmt_k(ai.tokens_in),
+            fmt_k(ai.tokens_cached),
+            fmt_k(ai.tokens_out),
+            fmt_k(ai.tokens_think),
+            ai.tps,
+            ai.requests,
+            ai.errors,
+            if ai.last_error.is_empty() { String::new() } else { format!("\nLast error: {}", ai.last_error) }
+        );
+        // The right side of the status bar lays out right to left: tokens, ping, state, model, dot.
+        ui.label(RichText::new(format!("{} in · {} out", fmt_k(ai.tokens_in), fmt_k(ai.tokens_out + ai.tokens_think))).color(MUTED)).on_hover_text(&details);
+        let (ptxt, pc) = if ai.ping_ok {
+            let m = ai.ping_ms.unwrap_or(0);
+            (format!("ping {m} ms"), if m < 600 { OK } else if m < 1500 { WARN } else { ERR })
+        } else if !ai.ping_err.is_empty() {
+            ("ping failed".to_string(), ERR)
+        } else {
+            ("ping -".to_string(), MUTED)
+        };
+        ui.label(RichText::new(ptxt).color(pc)).on_hover_text(&details);
+        ui.label(RichText::new(&state).color(color)).on_hover_text(&details);
+        ui.label(RichText::new(&ai.model).strong().color(Color32::from_rgb(225, 230, 240))).on_hover_text(&details);
+        let (r, resp) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
+        ui.painter().circle_filled(r.center(), 4.5, color);
+        resp.on_hover_text(&details);
+    }
+}
+
+impl App {
 
     fn episode_list(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
@@ -498,14 +614,17 @@ impl App {
                             if n == 0 {
                                 ui.label(RichText::new("not transcribed").small().color(MUTED));
                             } else {
-                                ui.label(RichText::new(format!("{n} lines")).small().color(MUTED));
-                                let c = if pct == 100 { OK } else if pct > 0 { WARN } else { MUTED };
-                                ui.label(RichText::new(format!("{pct}% translated")).small().color(c));
+                                ui.label(RichText::new(format!("{n} lines")).color(MUTED));
+                                let c = if pct == 100 { OK } else if pct > 0 { TEAL } else { MUTED };
+                                ui.label(RichText::new(format!("{pct}% translated")).size(14.0).strong().color(c));
                                 if e.in_memory {
                                     ui.label(RichText::new("").small()).on_hover_text("In story memory");
                                 }
                             }
                         });
+                        if n > 0 && pct > 0 {
+                            ui.add(egui::ProgressBar::new(pct as f32 / 100.0).desired_height(5.0).fill(if pct == 100 { OK } else { TEAL }));
+                        }
                     })
                     .response
                     .interact(Sense::click());
@@ -559,6 +678,14 @@ impl App {
                     self.episodes[i].translated_upto = 0;
                 }
                 self.start_translate(i);
+            }
+            let diar_ready = std::path::Path::new(&self.s.seg_model).exists() && std::path::Path::new(&self.s.emb_model).exists();
+            let sp = ui
+                .add_enabled(!busy && has_cues && diar_ready, egui::Button::new("Detect speakers"))
+                .on_hover_text("Find who speaks each line again, without transcribing again. Speaker names you set before may need setting again.")
+                .on_disabled_hover_text(if diar_ready { "Transcribe first" } else { "Download Pyannote segmentation and 3D-Speaker in Settings first" });
+            if sp.clicked() {
+                self.start_speakers(i);
             }
             if ui.add_enabled(!busy && has_cues, egui::Button::new("Update memory")).on_hover_text("Summarise this episode and learn characters & slang").clicked() {
                 self.start_memory(i);
@@ -813,56 +940,121 @@ impl App {
             ui.label(RichText::new("Story so far").strong());
             changed |= ui.add(egui::TextEdit::multiline(&mut m.synopsis).desired_rows(4).desired_width(f32::INFINITY)).changed();
 
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("Characters ({})", m.characters.len())).strong());
-                if ui.small_button("+").clicked() {
-                    m.characters.push(Character::default());
+            // Undo bar for the last deleted card
+            if let Some(u) = &self.mem_undo {
+                let what = match u {
+                    MemUndo::Char(_, c) => format!("Deleted character \"{}\"", c.name),
+                    MemUndo::Term(_, t) => format!("Deleted expression \"{}\"", t.term),
+                };
+                let mut undo = false;
+                let mut close = false;
+                egui::Frame::new().fill(Color32::from_rgb(49, 38, 74)).corner_radius(12.0).inner_margin(egui::Margin::symmetric(12, 6)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(what).color(Color32::from_rgb(233, 225, 255)));
+                        undo = ui.button(RichText::new("Undo").strong().color(VIOLET)).clicked();
+                        close = ui.button("Dismiss").clicked();
+                    });
+                });
+                if undo {
+                    match self.mem_undo.take() {
+                        Some(MemUndo::Char(k, c)) => m.characters.insert(k.min(m.characters.len()), c),
+                        Some(MemUndo::Term(k, t)) => m.glossary.insert(k.min(m.glossary.len()), t),
+                        None => {}
+                    }
                     changed = true;
+                } else if close {
+                    self.mem_undo = None;
                 }
-            });
+                ui.add_space(6.0);
+            }
+
+            ui.add_space(14.0);
+            let mut add = false;
+            section_header(ui, "Characters", m.characters.len(), VIOLET, &mut add, "Add character");
+            if add {
+                m.characters.insert(0, Character::default());
+                changed = true;
+            }
             let mut del = None;
-            egui::Grid::new("chars").num_columns(4).striped(true).spacing([8.0, 4.0]).show(ui, |ui| {
-                for (k, c) in m.characters.iter_mut().enumerate() {
-                    changed |= ui.add(egui::TextEdit::singleline(&mut c.name).desired_width(120.0).hint_text("Name")).changed();
-                    changed |= ui.add(egui::TextEdit::singleline(&mut c.description).desired_width(340.0).hint_text("Who they are")).changed();
-                    changed |= ui.add(egui::TextEdit::singleline(&mut c.speech_style).desired_width(260.0).hint_text("How they talk")).changed();
-                    if ui.small_button("Remove").clicked() {
+            card_grid(ui, m.characters.len(), 300.0, |ui, k| {
+                let c = &mut m.characters[k];
+                let col = PALETTE[name_hash(&c.name) % PALETTE.len()];
+                mem_card(ui, col, |ui| {
+                    ui.horizontal(|ui| {
+                        avatar(ui, &c.name, col);
+                        ui.vertical(|ui| {
+                            changed |= ui.add(egui::TextEdit::singleline(&mut c.name).frame(egui::Frame::NONE).hint_text("Name").font(egui::FontId::proportional(17.0)).text_color(Color32::WHITE).desired_width(f32::INFINITY)).changed();
+                        });
+                    });
+                    ui.add_space(4.0);
+                    changed |= ui.add(egui::TextEdit::multiline(&mut c.description).frame(egui::Frame::NONE).hint_text("Who they are").desired_rows(1).desired_width(f32::INFINITY).text_color(Color32::from_rgb(214, 220, 232))).changed();
+                    ui.add_space(6.0);
+                    egui::Frame::new().fill(col.gamma_multiply(0.14)).corner_radius(10.0).inner_margin(egui::Margin::symmetric(10, 5)).show(ui, |ui| {
+                        ui.label(RichText::new("HOW THEY TALK").size(10.0).strong().color(col));
+                        changed |= ui.add(egui::TextEdit::multiline(&mut c.speech_style).frame(egui::Frame::NONE).hint_text("Slang, tone, catchphrases").desired_rows(1).desired_width(f32::INFINITY).text_color(Color32::from_rgb(225, 228, 238))).changed();
+                    });
+                    if delete_link(ui) {
                         del = Some(k);
                     }
-                    ui.end_row();
-                }
+                });
             });
             if let Some(k) = del {
-                m.characters.remove(k);
+                let c = m.characters.remove(k);
+                self.mem_undo = Some(MemUndo::Char(k, c));
                 changed = true;
             }
 
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("Glossary of Chilean expressions ({})", m.glossary.len())).strong());
-                if ui.small_button("+").clicked() {
-                    m.glossary.push(Term::default());
-                    changed = true;
-                }
-            });
+            ui.add_space(18.0);
+            let mut add = false;
+            section_header(ui, "Chilean expressions", m.glossary.len(), PINK, &mut add, "Add expression");
+            if add {
+                m.glossary.insert(0, Term::default());
+                self.gloss_filter.clear();
+                changed = true;
+            }
+            ui.add(egui::TextEdit::singleline(&mut self.gloss_filter).hint_text("Search expressions or meanings").desired_width(320.0));
+            ui.add_space(6.0);
+            let f = self.gloss_filter.to_lowercase();
+            let shown: Vec<usize> = (0..m.glossary.len())
+                .filter(|&k| f.is_empty() || m.glossary[k].term.to_lowercase().contains(&f) || m.glossary[k].meaning.to_lowercase().contains(&f) || m.glossary[k].term.is_empty())
+                .collect();
             let mut del = None;
-            egui::Grid::new("gloss").num_columns(4).striped(true).spacing([8.0, 4.0]).show(ui, |ui| {
-                for (k, t) in m.glossary.iter_mut().enumerate() {
-                    changed |= ui.add(egui::TextEdit::singleline(&mut t.term).desired_width(140.0)).changed();
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.set_min_width(260.0);
-                        ui.label(rtl::visual(&t.meaning));
+            card_grid(ui, shown.len(), 260.0, |ui, j| {
+                let k = shown[j];
+                let t = &mut m.glossary[k];
+                let col = PALETTE[(name_hash(&t.term) + 3) % PALETTE.len()];
+                mem_card(ui, col, |ui| {
+                    changed |= ui.add(egui::TextEdit::singleline(&mut t.term).frame(egui::Frame::NONE).hint_text("expression").font(egui::FontId::proportional(18.0)).text_color(col).desired_width(f32::INFINITY)).changed();
+                    // Persian shows as a label (egui lays out RTL correctly there); click to edit.
+                    let eid = egui::Id::unique(("gloss-edit", k));
+                    let editing = ui.ctx().data(|d| d.get_temp::<bool>(eid).unwrap_or(false)) || t.meaning.is_empty();
+                    ui.with_layout(Layout::top_down(Align::Max), |ui| {
+                        if editing {
+                            let r = ui.add(egui::TextEdit::multiline(&mut t.meaning).hint_text("meaning").desired_rows(2).desired_width(f32::INFINITY));
+                            changed |= r.changed();
+                            if r.lost_focus() {
+                                ui.ctx().data_mut(|d| d.insert_temp(eid, false));
+                            }
+                        } else {
+                            let r = ui
+                                .add(egui::Label::new(RichText::new(rtl::visual_wrapped(&t.meaning, 34)).size(15.0).color(Color32::from_rgb(232, 235, 242))).wrap().sense(Sense::click()))
+                                .on_hover_text("Click to edit");
+                            if r.clicked() {
+                                ui.ctx().data_mut(|d| d.insert_temp(eid, true));
+                            }
+                        }
                     });
-                    ui.add(egui::Label::new(RichText::new(&t.example).italics().color(MUTED)).truncate());
-                    if ui.small_button("Remove").clicked() {
+                    if !t.example.is_empty() || ui.ui_contains_pointer() {
+                        changed |= ui.add(egui::TextEdit::multiline(&mut t.example).frame(egui::Frame::NONE).hint_text("Example line").desired_rows(1).desired_width(f32::INFINITY).font(egui::FontId::proportional(13.0)).text_color(MUTED)).changed();
+                    }
+                    if delete_link(ui) {
                         del = Some(k);
                     }
-                    ui.end_row();
-                }
+                });
             });
             if let Some(k) = del {
-                m.glossary.remove(k);
+                let t = m.glossary.remove(k);
+                self.mem_undo = Some(MemUndo::Term(k, t));
                 changed = true;
             }
 
@@ -1248,6 +1440,17 @@ impl App {
                                 }
                             });
                             ui.end_row();
+                            if p.kind == ProviderKind::Gemini {
+                                ui.label("Thinking");
+                                ui.horizontal(|ui| {
+                                    for (v, l) in [("low", "Low (fastest)"), ("medium", "Medium"), ("high", "High (slow)"), ("default", "Model default")] {
+                                        dirty |= ui.radio_value(&mut p.thinking, v.to_string(), l).changed();
+                                    }
+                                })
+                                .response
+                                .on_hover_text("How long Gemini reasons before it writes. Google recommends Low for high-throughput work like subtitles; Gemini 4 uses High by default, which is much slower.");
+                                ui.end_row();
+                            }
                             ui.label("API keys");
                             let show = self.show_keys.contains(&k);
                             ui.horizontal(|ui| {
@@ -1524,8 +1727,146 @@ fn speaker_color(s: &str) -> Color32 {
     palette[(h as usize) % palette.len()]
 }
 
+enum MemUndo {
+    Char(usize, Character),
+    Term(usize, Term),
+}
+
+const VIOLET: Color32 = Color32::from_rgb(167, 139, 250);
+const PINK: Color32 = Color32::from_rgb(244, 114, 182);
+const PALETTE: [Color32; 8] = [
+    Color32::from_rgb(167, 139, 250),
+    Color32::from_rgb(244, 114, 182),
+    Color32::from_rgb(251, 191, 36),
+    Color32::from_rgb(52, 211, 153),
+    Color32::from_rgb(56, 189, 248),
+    Color32::from_rgb(251, 113, 133),
+    Color32::from_rgb(163, 230, 53),
+    Color32::from_rgb(129, 140, 248),
+];
+
+fn name_hash(s: &str) -> usize {
+    s.trim().to_lowercase().bytes().fold(7usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize))
+}
+
+fn section_header(ui: &mut egui::Ui, title: &str, n: usize, col: Color32, add: &mut bool, add_label: &str) {
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(egui::vec2(4.0, 22.0), Sense::hover());
+        ui.painter().rect_filled(r, 2.0, col);
+        ui.label(RichText::new(title).size(20.0).strong().color(Color32::WHITE));
+        egui::Frame::new().fill(col.gamma_multiply(0.18)).corner_radius(10.0).inner_margin(egui::Margin::symmetric(8, 2)).show(ui, |ui| {
+            ui.label(RichText::new(n.to_string()).strong().color(col));
+        });
+        ui.add_space(8.0);
+        let b = egui::Button::new(RichText::new(format!("+  {add_label}")).color(Color32::from_rgb(20, 16, 34)).strong()).fill(col).corner_radius(14.0);
+        if ui.add(b).clicked() {
+            *add = true;
+        }
+    });
+    ui.add_space(8.0);
+}
+
+/// Lays out `n` cards in as many columns as fit, each row top-aligned.
+fn card_grid(ui: &mut egui::Ui, n: usize, min_w: f32, mut f: impl FnMut(&mut egui::Ui, usize)) {
+    let gap = 12.0;
+    let avail = ui.available_width() - 4.0;
+    let cols = (((avail + gap) / (min_w + gap)).floor() as usize).max(1);
+    let w = (avail - gap * (cols as f32 - 1.0)) / cols as f32;
+    let mut k = 0;
+    while k < n {
+        ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for _ in 0..cols {
+                if k >= n {
+                    break;
+                }
+                ui.allocate_ui_with_layout(egui::vec2(w, 0.0), Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(w);
+                    f(ui, k);
+                });
+                k += 1;
+            }
+        });
+        ui.add_space(gap);
+    }
+}
+
+/// Rounded card with a soft border that lights up in its colour on hover.
+fn mem_card(ui: &mut egui::Ui, col: Color32, add: impl FnOnce(&mut egui::Ui)) {
+    let id = ui.next_auto_id();
+    let hovered = ui.ctx().data(|d| d.get_temp::<bool>(id).unwrap_or(false));
+    let stroke = if hovered { egui::Stroke::new(1.5, col.gamma_multiply(0.8)) } else { egui::Stroke::new(1.0, Color32::from_rgb(40, 47, 61)) };
+    let r = egui::Frame::new()
+        .fill(if hovered { Color32::from_rgb(29, 34, 46) } else { Color32::from_rgb(24, 28, 38) })
+        .stroke(stroke)
+        .corner_radius(16.0)
+        .inner_margin(egui::Margin::same(14))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui)
+        })
+        .response;
+    let h = ui.rect_contains_pointer(r.rect);
+    ui.ctx().data_mut(|d| d.insert_temp(id, h));
+}
+
+/// Quiet "Delete" at the bottom of a card, red only on hover.
+fn delete_link(ui: &mut egui::Ui) -> bool {
+    ui.add_space(2.0);
+    let mut clicked = false;
+    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+        let b = egui::Button::new(RichText::new("Delete").size(12.0).color(MUTED)).frame(false);
+        let r = ui.add(b);
+        if r.hovered() {
+            ui.painter().text(r.rect.center(), egui::Align2::CENTER_CENTER, "Delete", egui::FontId::proportional(12.0), ERR);
+        }
+        clicked = r.clicked();
+    });
+    clicked
+}
+
+fn avatar(ui: &mut egui::Ui, name: &str, col: Color32) {
+    let (r, _) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), Sense::hover());
+    ui.painter().circle_filled(r.center(), 18.0, col.gamma_multiply(0.22));
+    ui.painter().circle_stroke(r.center(), 18.0, egui::Stroke::new(1.5, col));
+    let ini: String = name.trim().chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "?".into());
+    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, ini, egui::FontId::proportional(17.0), col);
+}
+
+fn fmt_dur(secs: f32) -> String {
+    let s = secs.max(0.0) as u64;
+    if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
+}
+
 fn clip_get() -> Option<String> {
     arboard::Clipboard::new().ok()?.get_text().ok().filter(|t| !t.is_empty())
+}
+
+/// Right-click menu for a text field: Paste at the cursor, Copy all, Select all is Ctrl+A, Clear.
+fn clip_menu(resp: &egui::Response, text: &mut String) {
+    let id = resp.id;
+    let ctx = resp.ctx.clone();
+    resp.context_menu(|ui| {
+        if ui.button("Paste").clicked() {
+            if let Some(t) = clip_get() {
+                let at = egui::TextEdit::load_state(&ctx, id)
+                    .and_then(|s| s.cursor.char_range())
+                    .map(|r| r.primary.index.0)
+                    .unwrap_or(text.chars().count());
+                let byte = text.char_indices().nth(at).map(|(b, _)| b).unwrap_or(text.len());
+                text.insert_str(byte, t.trim_end_matches(['\r', '\n']));
+            }
+            ui.close();
+        }
+        if ui.button("Copy all").clicked() {
+            clip_set(text);
+            ui.close();
+        }
+        if ui.button("Clear").clicked() {
+            text.clear();
+            ui.close();
+        }
+    });
 }
 
 fn clip_set(t: &str) {
